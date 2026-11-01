@@ -26,6 +26,36 @@ async function openMenu(app: Page) {
   await app.locator("#lib-menu").waitFor({ timeout: 5000 });
 }
 
+/**
+ * Wait out the composer peek-bar fade that starts when its sheet opens. axe
+ * sampled mid-fade blends the bar's text over the page and reports contrast
+ * that never exists at rest; the settled hidden bar is the truthful state.
+ * Same rationale as `awaitRevealSettled`.
+ */
+async function awaitPeekSettled(app: Page) {
+  await app.waitForFunction(() => {
+    const peek = document.querySelector(".peek-bar");
+    return !!peek && getComputedStyle(peek).opacity === "0";
+  });
+}
+
+/**
+ * Wait out the drawer's open transition (slide-in + staggered item fades).
+ * axe sampled mid-fade sees partially transparent `.drawer-item` text over the
+ * surface and reports contrast no user ever rests on; the settled drawer is the
+ * truthful state. Same rationale as `awaitRevealSettled`.
+ */
+async function awaitDrawerSettled(app: Page) {
+  await app.waitForFunction(() => {
+    const drawer = document.querySelector("#side-drawer.open");
+    if (!drawer) return false;
+    const items = Array.from(drawer.querySelectorAll(".drawer-item"));
+    if (items.length === 0) return false;
+    if (!items.every((el) => getComputedStyle(el).opacity === "1")) return false;
+    return getComputedStyle(drawer).transform === "none";
+  });
+}
+
 test("composer-empty", async ({ app }) => {
   skipUnlessEmu("composer-empty");
   test.skip(isMobileProj(), "mobile composer is a closed sheet; see mobile-sheet-open");
@@ -353,6 +383,7 @@ test("drawer-open", async ({ app }) => {
   skipUnlessEmu("drawer-open");
   await app.getByRole("button", { name: /sections menu/i }).click();
   await expect(app.getByRole("navigation", { name: "Sections" })).toBeVisible();
+  await awaitDrawerSettled(app);
   await scanState(app, "drawer-open");
 });
 
@@ -421,6 +452,7 @@ test("mobile-sheet-open", async ({ app }) => {
   test.skip(!isMobileProj(), "mobile sheet only");
   await app.getByRole("button", { name: /tap to expand/i }).click();
   await expect(app.getByRole("dialog", { name: "Image composer" })).toBeVisible();
+  await awaitPeekSettled(app);
   await scanState(app, "mobile-sheet-open");
 });
 
