@@ -13,6 +13,9 @@ export interface InpaintMeta {
   composited: boolean;
   /** User reference images sent after the base images (absent/0 = none). */
   extraRefs?: number;
+  /** Redacted areas were withheld (flat black) and restored in the saved image.
+   *  Absent = false; old rows read unchanged. */
+  redacted?: boolean;
 }
 
 export interface Generation {

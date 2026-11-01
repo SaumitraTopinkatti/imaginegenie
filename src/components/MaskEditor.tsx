@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import Dialog from "./Dialog";
-import { INPAINT_MAX_DIM, MASK_ALPHA, MASK_COLOR } from "../lib/inpaint";
+import { INPAINT_MAX_DIM, MASK_ALPHA, MASK_COLOR, REDACT_COLOR, maskHasAlpha } from "../lib/inpaint";
 
 /**
  * Mask editor (D1/D2/D14). Plain Canvas 2D, no deps.
@@ -19,10 +19,24 @@ import { INPAINT_MAX_DIM, MASK_ALPHA, MASK_COLOR } from "../lib/inpaint";
  */
 
 export interface MaskEditorHandle {
-  hasMask(): boolean;
-  exportImages(): Promise<{ original: string; marked: string; width: number; height: number }>;
-  /** Opaque-red binary mask at the working grid, for the N7 composite. */
-  getMaskCanvas(): HTMLCanvasElement;
+  exportImages(): Promise<{
+    original: string;
+    /** Clean base + opaque black over the dilated redact mask (= original when none). */
+    sentOriginal: string;
+    marked: string;
+    width: number;
+    height: number;
+    redacted: boolean;
+    /** Snapshot clones: later editor strokes never affect an in-flight run. */
+    paintMask: HTMLCanvasElement;
+    redactMask: HTMLCanvasElement;
+  }>;
+}
+
+export interface MaskInfo {
+  painted: boolean;
+  coverage: number;
+  hasRedaction: boolean;
 }
 
 interface Pt {
@@ -31,7 +45,7 @@ interface Pt {
 }
 
 interface Stroke {
-  mode: "paint" | "erase";
+  mode: "paint" | "redact" | "erase";
   /** Brush diameter in working-grid px (converted from screen px at stroke start). */
   size: number;
   points: Pt[];
@@ -41,7 +55,7 @@ interface MaskEditorProps {
   /** Source image data URL. A change asks to discard strokes first (Dialog). */
   sourceUrl: string;
   sourceLabel: string;
-  onMaskChange?: (hasMask: boolean, coverage: number) => void;
+  onMaskChange?: (info: MaskInfo) => void;
   /** Increment to close the discard confirm (tab switch hides the section
    *  but portals survive — InpaintTab bumps this when going hidden). */
   dismissDialogsSignal?: number;
@@ -50,10 +64,58 @@ interface MaskEditorProps {
 const MIN_BRUSH_SCREEN = 4;
 const MAX_BRUSH_SCREEN = 160;
 
+/** Display-only diagonal hatch for redacted areas (sent bytes stay flat black). */
+let hatchTile: HTMLCanvasElement | null = null;
+function getHatchTile(): HTMLCanvasElement {
+  if (hatchTile) return hatchTile;
+  const tile = document.createElement("canvas");
+  tile.width = 8;
+  tile.height = 8;
+  const ctx = tile.getContext("2d");
+  if (ctx) {
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.5)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(-2, 6);
+    ctx.lineTo(6, -2);
+    ctx.moveTo(2, 10);
+    ctx.lineTo(10, 2);
+    ctx.stroke();
+  }
+  hatchTile = tile;
+  return tile;
+}
+
 function encodeCanvas(canvas: HTMLCanvasElement): string {
   // Mirror the fileToDataUrl rule: PNG only when small, else JPEG ~0.92.
   const small = canvas.width * canvas.height < 900 * 900;
   return canvas.toDataURL(small ? "image/png" : "image/jpeg", 0.92);
+}
+
+function cloneCanvas(src: HTMLCanvasElement): HTMLCanvasElement {
+  const out = document.createElement("canvas");
+  out.width = src.width;
+  out.height = src.height;
+  out.getContext("2d")?.drawImage(src, 0, 0);
+  return out;
+}
+
+/** Union-of-8-shifts dilation, used to keep the withheld black under the edges. */
+function dilateMask(mask: HTMLCanvasElement, radius: number): HTMLCanvasElement {
+  const out = document.createElement("canvas");
+  out.width = mask.width;
+  out.height = mask.height;
+  const ctx = out.getContext("2d");
+  if (!ctx) return out;
+  ctx.drawImage(mask, 0, 0);
+  ctx.globalCompositeOperation = "lighten";
+  const steps: Array<[number, number]> = [
+    [1, 0], [-1, 0], [0, 1], [0, -1],
+    [1, 1], [1, -1], [-1, 1], [-1, -1],
+  ];
+  for (const [dx, dy] of steps) ctx.drawImage(mask, dx * radius, dy * radius);
+  ctx.globalCompositeOperation = "source-over";
+  return out;
 }
 
 const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEditor(
@@ -62,21 +124,25 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
 ) {
   const baseRef = useRef<HTMLCanvasElement>(null);
   const overlayRef = useRef<HTMLCanvasElement>(null);
+  const redactOverlayRef = useRef<HTMLCanvasElement>(null);
   const cursorRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   /** Offscreen working canvases at the source grid (long side ≤ 2048, D3). */
   const baseCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const redactMaskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const redoRef = useRef<Stroke[]>([]);
   const liveRef = useRef<Stroke | null>(null);
   const loadedUrlRef = useRef<string>("");
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [dims, setDims] = useState({ w: 0, h: 0 });
-  const [mode, setMode] = useState<"paint" | "erase">("paint");
+  const [mode, setMode] = useState<"paint" | "redact" | "erase">("paint");
   const [brushScreen, setBrushScreen] = useState(44);
   const [version, setVersion] = useState(0); // stroke-history generation
   const [coverage, setCoverage] = useState(0);
+  const [redactCoverage, setRedactCoverage] = useState(0);
+  const [hasRedaction, setHasRedaction] = useState(false);
   const [pendingSource, setPendingSource] = useState<string | null>(null);
   // Size preview (N14): shown on every size change, fades ~900ms after last.
   const [previewVisible, setPreviewVisible] = useState(false);
@@ -108,33 +174,44 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
   const maskChangeRef = useRef(onMaskChange);
   maskChangeRef.current = onMaskChange;
 
-  const notifyMask = useCallback((cov: number) => {
-    setCoverage(cov);
-    maskChangeRef.current?.(strokesRef.current.length > 0 && cov > 0, cov);
-  }, []);
-
-  /** Cheap coverage: sample mask alpha on a 48px-downscaled copy after a stroke ends. */
-  const measureCoverage = useCallback((): number => {
-    const mask = maskCanvasRef.current;
-    if (!mask || strokesRef.current.length === 0) return 0;
+  /** Alpha stats on a 128px-downscaled copy: cheap enough to run per stroke. */
+  const scanMask = useCallback((mask: HTMLCanvasElement | null): { coverage: number; any: boolean } => {
+    if (!mask) return { coverage: 0, any: false };
     const probe = document.createElement("canvas");
-    const s = 48;
+    const s = 128;
     probe.width = s;
     probe.height = Math.max(1, Math.round((s * mask.height) / mask.width));
     const ctx = probe.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return 0;
+    if (!ctx) return { coverage: 0, any: false };
     ctx.drawImage(mask, 0, 0, probe.width, probe.height);
     const data = ctx.getImageData(0, 0, probe.width, probe.height).data;
     let hit = 0;
     for (let i = 3; i < data.length; i += 4) if (data[i] > 0) hit += 1;
-    return hit / (data.length / 4);
+    return { coverage: hit / (data.length / 4), any: hit > 0 };
   }, []);
 
-  const paintStrokeOn = useCallback(
-    (ctx: CanvasRenderingContext2D, s: Stroke, fromIndex: number) => {
+  const notifyMask = useCallback(() => {
+    const paint = scanMask(maskCanvasRef.current);
+    const redact = scanMask(redactMaskCanvasRef.current);
+    setCoverage(paint.coverage);
+    setRedactCoverage(redact.coverage);
+    setHasRedaction(redact.any);
+    maskChangeRef.current?.({ painted: paint.any, coverage: paint.coverage, hasRedaction: redact.any });
+  }, [scanMask]);
+
+  /** Draw one stroke with a given composite op onto one canvas. */
+  const strokePath = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      s: Stroke,
+      fromIndex: number,
+      op: GlobalCompositeOperation,
+      style: string | CanvasPattern
+    ) => {
       ctx.save();
-      ctx.globalCompositeOperation = s.mode === "erase" ? "destination-out" : "source-over";
-      ctx.strokeStyle = MASK_COLOR;
+      ctx.globalCompositeOperation = op;
+      ctx.strokeStyle = style;
+      ctx.fillStyle = style;
       ctx.lineWidth = Math.max(1, s.size);
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -144,7 +221,6 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       if (start === 0 && pts.length === 1) {
         // Single tap stamps a dab (single-pointer path, WCAG 2.5.7).
         ctx.arc(pts[0].x, pts[0].y, Math.max(0.5, s.size / 2), 0, Math.PI * 2);
-        ctx.fillStyle = MASK_COLOR;
         ctx.fill();
       } else {
         const anchor = start === 0 ? pts[0] : pts[start - 1];
@@ -157,21 +233,61 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     []
   );
 
+  /**
+   * Apply a stroke to both masks. Each stroke punches its own path out of the
+   * opposite mask (`destination-out`), so the masks stay disjoint by
+   * construction: the last stroke wins and undo/redo/clear stay deterministic.
+   */
+  const applyStroke = useCallback(
+    (s: Stroke, fromIndex: number) => {
+      const paintMask = maskCanvasRef.current;
+      const paintOverlay = overlayRef.current;
+      const redactMask = redactMaskCanvasRef.current;
+      const redactOverlay = redactOverlayRef.current;
+      if (!paintMask || !paintOverlay || !redactMask || !redactOverlay) return;
+      const pm = paintMask.getContext("2d");
+      const po = paintOverlay.getContext("2d");
+      const rm = redactMask.getContext("2d");
+      const ro = redactOverlay.getContext("2d");
+      if (!pm || !po || !rm || !ro) return;
+
+      const erase = s.mode === "erase";
+      const paint = s.mode === "paint";
+      // Paint mask/overlay: paint adds red, redact/erase clear it.
+      const paintOp: GlobalCompositeOperation = paint ? "source-over" : "destination-out";
+      strokePath(pm, s, fromIndex, paintOp, MASK_COLOR);
+      strokePath(po, s, fromIndex, paintOp, MASK_COLOR);
+      // Redact mask/overlay: redact adds black, paint/erase clear it.
+      const redactOp: GlobalCompositeOperation = erase || paint ? "destination-out" : "source-over";
+      strokePath(rm, s, fromIndex, redactOp, REDACT_COLOR);
+      strokePath(ro, s, fromIndex, redactOp, REDACT_COLOR);
+      // Display hint only: hatch the just-painted redact content.
+      if (!erase && !paint) {
+        const pattern = ro.createPattern(getHatchTile(), "repeat");
+        if (pattern) strokePath(ro, s, fromIndex, "source-over", pattern);
+      }
+    },
+    [strokePath]
+  );
+
   /** Full vector replay (D2): clear, then repaint every stroke. */
   const replay = useCallback(() => {
     const mask = maskCanvasRef.current;
     const overlay = overlayRef.current;
-    if (!mask || !overlay) return;
+    const redactMask = redactMaskCanvasRef.current;
+    const redactOverlay = redactOverlayRef.current;
+    if (!mask || !overlay || !redactMask || !redactOverlay) return;
     const mctx = mask.getContext("2d");
     const octx = overlay.getContext("2d");
-    if (!mctx || !octx) return;
+    const rmctx = redactMask.getContext("2d");
+    const roctx = redactOverlay.getContext("2d");
+    if (!mctx || !octx || !rmctx || !roctx) return;
     mctx.clearRect(0, 0, mask.width, mask.height);
     octx.clearRect(0, 0, overlay.width, overlay.height);
-    for (const s of strokesRef.current) {
-      paintStrokeOn(mctx, s, 0);
-      paintStrokeOn(octx, s, 0);
-    }
-  }, [paintStrokeOn]);
+    rmctx.clearRect(0, 0, redactMask.width, redactMask.height);
+    roctx.clearRect(0, 0, redactOverlay.width, redactOverlay.height);
+    for (const s of strokesRef.current) applyStroke(s, 0);
+  }, [applyStroke]);
 
   const loadSource = useCallback(
     async (url: string) => {
@@ -192,19 +308,26 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
         const mask = document.createElement("canvas");
         mask.width = w;
         mask.height = h;
+        const redactMask = document.createElement("canvas");
+        redactMask.width = w;
+        redactMask.height = h;
         baseCanvasRef.current = base;
         maskCanvasRef.current = mask;
+        redactMaskCanvasRef.current = redactMask;
         strokesRef.current = [];
         redoRef.current = [];
         liveRef.current = null;
         loadedUrlRef.current = url;
         // Display canvases: React owns width/height attrs (setting them clears,
-        // so the base is painted post-commit in the effect below). Clear the
-        // overlay now for same-grid source swaps, where React won't reset it.
+        // so the base is painted post-commit in the effect below). Clear both
+        // overlays now for same-grid source swaps, where React won't reset them.
         overlayRef.current?.getContext("2d")?.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
+        redactOverlayRef.current
+          ?.getContext("2d")
+          ?.clearRect(0, 0, redactOverlayRef.current.width, redactOverlayRef.current.height);
         setDims({ w, h });
         setVersion((v) => v + 1);
-        notifyMask(0);
+        notifyMask();
         setStatus("ready");
       } catch {
         setStatus("error");
@@ -273,13 +396,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       return out;
     };
     const drawLiveSegment = (s: Stroke, from: number) => {
-      const mask = maskCanvasRef.current;
-      const overlay = overlayRef.current;
-      const mctx = mask?.getContext("2d");
-      const octx = overlay?.getContext("2d");
-      if (!mctx || !octx) return;
-      paintStrokeOn(mctx, s, from);
-      paintStrokeOn(octx, s, from);
+      applyStroke(s, from);
     };
     const onDown = (e: PointerEvent) => {
       if (!e.isPrimary) return;
@@ -339,7 +456,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       strokesRef.current.push(live);
       redoRef.current = [];
       setVersion((v) => v + 1);
-      notifyMask(measureCoverage());
+      notifyMask();
     };
     const onUp = (e: PointerEvent) => endStroke(e, true);
     const onCancel = (e: PointerEvent) => endStroke(e, false);
@@ -358,7 +475,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       canvas.removeEventListener("pointercancel", onCancel);
       canvas.removeEventListener("pointerleave", onLeave);
     };
-  }, [status, eventPoint, paintStrokeOn, replay, measureCoverage, notifyMask]);
+  }, [status, eventPoint, applyStroke, replay, notifyMask]);
 
   const undo = useCallback(() => {
     const s = strokesRef.current.pop();
@@ -366,8 +483,8 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     redoRef.current.push(s);
     replay();
     setVersion((v) => v + 1);
-    notifyMask(measureCoverage());
-  }, [replay, measureCoverage, notifyMask]);
+    notifyMask();
+  }, [replay, notifyMask]);
 
   const redo = useCallback(() => {
     const s = redoRef.current.pop();
@@ -375,8 +492,8 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     strokesRef.current.push(s);
     replay();
     setVersion((v) => v + 1);
-    notifyMask(measureCoverage());
-  }, [replay, measureCoverage, notifyMask]);
+    notifyMask();
+  }, [replay, notifyMask]);
 
   const clear = useCallback(() => {
     if (strokesRef.current.length === 0) return;
@@ -384,7 +501,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     redoRef.current = [];
     replay();
     setVersion((v) => v + 1);
-    notifyMask(0);
+    notifyMask();
   }, [replay, notifyMask]);
 
   const setBrush = useCallback(
@@ -444,28 +561,77 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
   useImperativeHandle(
     ref,
     () => ({
-      hasMask: () => strokesRef.current.length > 0,
+      // Everything below runs synchronously: masks and encodings are one
+      // atomic snapshot, so later strokes never leak into an in-flight run.
       exportImages: async () => {
         const base = baseCanvasRef.current;
         const mask = maskCanvasRef.current;
-        if (!base || !mask || loadedUrlRef.current === "") throw new Error("No source image loaded.");
+        const redactMask = redactMaskCanvasRef.current;
+        if (!base || !mask || !redactMask || loadedUrlRef.current === "")
+          throw new Error("No source image loaded.");
+        const width = base.width;
+        const height = base.height;
         const original = encodeCanvas(base);
+        const redacted = maskHasAlpha(redactMask);
+        // Snapshot clones (the composite reads these, never the live canvases).
+        const paintMask = cloneCanvas(mask);
+        const redactSnapshot = cloneCanvas(redactMask);
+
         const marked = document.createElement("canvas");
-        marked.width = base.width;
-        marked.height = base.height;
+        marked.width = width;
+        marked.height = height;
         const ctx = marked.getContext("2d");
         if (!ctx) throw new Error("Canvas not available.");
-        ctx.drawImage(base, 0, 0);
-        ctx.save();
-        ctx.globalAlpha = MASK_ALPHA;
-        ctx.drawImage(mask, 0, 0);
-        ctx.restore();
-        return { original, marked: encodeCanvas(marked), width: base.width, height: base.height };
-      },
-      getMaskCanvas: () => {
-        const mask = maskCanvasRef.current;
-        if (!mask) throw new Error("No source image loaded.");
-        return mask;
+
+        let sentOriginal = original;
+        if (redacted) {
+          const radius = Math.max(1, Math.round(Math.min(width, height) * 0.0015));
+          const dilated = dilateMask(redactMask, radius);
+          const black = document.createElement("canvas");
+          black.width = width;
+          black.height = height;
+          const bctx = black.getContext("2d");
+          if (!bctx) throw new Error("Canvas not available.");
+          bctx.fillStyle = REDACT_COLOR;
+          bctx.fillRect(0, 0, width, height);
+          bctx.globalCompositeOperation = "destination-in";
+          bctx.drawImage(dilated, 0, 0);
+
+          const sent = document.createElement("canvas");
+          sent.width = width;
+          sent.height = height;
+          const sctx = sent.getContext("2d");
+          if (!sctx) throw new Error("Canvas not available.");
+          sctx.drawImage(base, 0, 0);
+          sctx.drawImage(black, 0, 0);
+          sentOriginal = encodeCanvas(sent);
+
+          // Black first, then the red overlay at MASK_ALPHA.
+          ctx.drawImage(base, 0, 0);
+          ctx.drawImage(black, 0, 0);
+          ctx.save();
+          ctx.globalAlpha = MASK_ALPHA;
+          ctx.drawImage(mask, 0, 0);
+          ctx.restore();
+        } else {
+          // Existing sequence: byte-identical to the no-redaction export.
+          ctx.drawImage(base, 0, 0);
+          ctx.save();
+          ctx.globalAlpha = MASK_ALPHA;
+          ctx.drawImage(mask, 0, 0);
+          ctx.restore();
+        }
+
+        return {
+          original,
+          sentOriginal,
+          marked: encodeCanvas(marked),
+          width,
+          height,
+          redacted,
+          paintMask,
+          redactMask: redactSnapshot,
+        };
       },
     }),
     []
@@ -475,13 +641,14 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
   void version; // re-render trigger only; count is read from the ref
   const label =
     status === "ready"
-      ? `Mask editor for ${sourceLabel}: ${strokeCount} stroke${strokeCount === 1 ? "" : "s"}, about ${Math.round(coverage * 100)}% of image marked`
+      ? `Mask editor for ${sourceLabel}: ${strokeCount} stroke${strokeCount === 1 ? "" : "s"}, about ${Math.round(coverage * 100)}% of image marked` +
+        (hasRedaction ? `, ${Math.round(redactCoverage * 100)}% redacted` : "")
       : `Mask editor for ${sourceLabel}`;
 
   return (
     <div ref={containerRef} className="mask-editor" onKeyDown={onContainerKey}>
       <div className="mask-toolbar" role="group" aria-label="Mask tools">
-        <div className="seg" role="group" aria-label="Brush mode">
+        <div className="seg seg-3" role="group" aria-label="Brush mode">
           <button
             type="button"
             className={mode === "paint" ? "active" : ""}
@@ -489,6 +656,14 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
             onClick={() => setMode("paint")}
           >
             Paint
+          </button>
+          <button
+            type="button"
+            className={mode === "redact" ? "active" : ""}
+            aria-pressed={mode === "redact"}
+            onClick={() => setMode("redact")}
+          >
+            Redact
           </button>
           <button
             type="button"
@@ -526,6 +701,11 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
           </button>
         </span>
       </div>
+      <p className="mask-help">
+        Red paints the edit area · Black hides an area from the AI (your original pixels are restored
+        afterwards) · Erase clears both. Redaction covers the source image only — extra references are
+        sent as-is.
+      </p>
       <div className="mask-stage" role="img" aria-label={label}>
         {status === "loading" && <p className="mask-status">Loading image…</p>}
         {status === "error" && (
@@ -542,6 +722,13 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
             width={dims.w}
             height={dims.h}
             style={{ opacity: MASK_ALPHA }}
+          />
+          <canvas
+            ref={redactOverlayRef}
+            className="mask-redact"
+            aria-hidden="true"
+            width={dims.w}
+            height={dims.h}
           />
           <div ref={cursorRef} className="mask-cursor" aria-hidden="true" />
           {previewVisible && status === "ready" && (

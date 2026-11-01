@@ -50,7 +50,11 @@ function fmtCost(n: number): string {
 interface InpaintResult {
   gen: Generation;
   beforeUrl: string;
+  /** Raw model output (memory-only; never saved to the library). */
+  rawUrl: string;
 }
+
+type ResultView = "after" | "raw" | "before";
 
 /** Optional user reference (upload or library), sent after the base images. */
 interface ExtraRef {
@@ -92,8 +96,9 @@ export default function InpaintTab({
   const [error, setError] = useState("");
   const [elapsed, setElapsed] = useState(0);
   const [result, setResult] = useState<InpaintResult | null>(null);
-  const [showBefore, setShowBefore] = useState(false);
+  const [view, setView] = useState<ResultView>("after");
   const [maskOk, setMaskOk] = useState(false);
+  const [hasRedaction, setHasRedaction] = useState(false);
   const [sourceDims, setSourceDims] = useState<{ w: number; h: number } | null>(null);
   /** Remount nonce: result-reuse clears the mask explicitly (no confirm). */
   const [editorKey, setEditorKey] = useState(0);
@@ -120,7 +125,7 @@ export default function InpaintTab({
     if (!pendingSource) return;
     setSource(pendingSource);
     setResult(null);
-    setShowBefore(false);
+    setView("after");
     onConsumeSource();
   }, [pendingSource, onConsumeSource]);
 
@@ -272,15 +277,25 @@ export default function InpaintTab({
       setShowLoader(true);
       setLoaderDone(false);
       setResult(null);
-      setShowBefore(false);
+      setView("after");
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       try {
-        const { original, marked, width, height } = await editor.exportImages();
+        // One atomic export at run start: images + mask clones. The network
+        // hop must never read live editor canvases afterwards (P0).
+        const exported = await editor.exportImages();
         const extraUrls = extraRefs.map((r) => r.url);
-        const prompt = buildInpaintPrompt({ instruction: trimmed, includeOriginal, extraRefs: extraUrls.length });
-        const refs = [...(includeOriginal ? [original, marked] : [marked]), ...extraUrls];
-        const aspect = nearestAspect(width, height).ratio;
+        const prompt = buildInpaintPrompt({
+          instruction: trimmed,
+          includeOriginal,
+          extraRefs: extraUrls.length,
+          redacted: exported.redacted,
+        });
+        const refs = [
+          ...(includeOriginal ? [exported.sentOriginal, exported.marked] : [exported.marked]),
+          ...extraUrls,
+        ];
+        const aspect = nearestAspect(exported.width, exported.height).ratio;
         const res = await generateImage(
           key,
           { prompt, aspect_ratio: aspect, resolution, refs, model: MODELS.seedream.requestId },
@@ -290,11 +305,17 @@ export default function InpaintTab({
         let finalUrl = outputUrl;
         let mediaType = res.mediaType;
         let composited = false;
-        if (pixelExact) {
+        if (pixelExact || exported.redacted) {
           try {
-            finalUrl = await compositeInpaint(original, outputUrl, editor.getMaskCanvas());
+            finalUrl = await compositeInpaint({
+              originalUrl: exported.original,
+              outputUrl,
+              paintMask: exported.paintMask,
+              redactMask: exported.redactMask,
+              pixelExact,
+            });
             mediaType = "image/jpeg";
-            composited = true;
+            composited = pixelExact;
           } catch {
             // Composite is a guarantee, not a gamble: a failure here must
             // not silently save drifted pixels as "exact".
@@ -318,10 +339,11 @@ export default function InpaintTab({
               includedOriginal: includeOriginal,
               composited,
               extraRefs: extraUrls.length,
+              redacted: exported.redacted,
             },
           });
           onSaved(gen);
-          setResult({ gen, beforeUrl: original });
+          setResult({ gen, beforeUrl: exported.original, rawUrl: outputUrl });
           pushToast("ok", `Inpaint ready — ${fmtCost(res.cost)}.`);
           // Mobile sheet closes on success, same as Studio's drawer.
           if (window.matchMedia(SHEET_MQ).matches) setSheetOpen(false);
@@ -369,8 +391,22 @@ export default function InpaintTab({
       : `${baseRefCount} + ${extraRefs.length} refs`;
   const promptPreview =
     instruction.trim() !== ""
-      ? buildInpaintPrompt({ instruction: instruction.trim(), includeOriginal, extraRefs: extraRefs.length })
+      ? buildInpaintPrompt({
+          instruction: instruction.trim(),
+          includeOriginal,
+          extraRefs: extraRefs.length,
+          redacted: hasRedaction,
+        })
       : "";
+  // Raw view exists only when the saved image differs from the model output.
+  const rawDiffers = result ? result.rawUrl !== result.gen.imageUrl : false;
+  const viewedUrl = !result
+    ? ""
+    : view === "raw"
+      ? result.rawUrl
+      : view === "before"
+        ? result.beforeUrl
+        : result.gen.imageUrl;
   const loaderAspect =
     sourceDims && sourceDims.h > 0 ? `${sourceDims.w} / ${sourceDims.h}` : "1 / 1";
   const loaderLong = 16;
@@ -389,12 +425,12 @@ export default function InpaintTab({
     setSource({ url: result.gen.imageUrl, kind: "image", label: "Inpaint result" });
     setEditorKey((k) => k + 1);
     setResult(null);
-    setShowBefore(false);
+    setView("after");
   };
 
   const copyResult = () => {
     if (!result) return;
-    void copyImageDataUrl(result.gen.imageUrl)
+    void copyImageDataUrl(viewedUrl)
       .then(() => pushToast("ok", "Image copied."))
       .catch(() => pushToast("err", "Copy failed in this browser."));
   };
@@ -455,6 +491,7 @@ export default function InpaintTab({
                       type="button"
                       className="btn btn-small"
                       aria-label={`Change image, currently: ${source.label}`}
+                      disabled={generating}
                       onClick={() => setPickerOpen(true)}
                     >
                       Change
@@ -674,7 +711,10 @@ export default function InpaintTab({
                       sourceUrl={source.url}
                       sourceLabel={source.label}
                       dismissDialogsSignal={dialogReset}
-                      onMaskChange={(ok) => setMaskOk(ok)}
+                      onMaskChange={(info) => {
+                        setMaskOk(info.painted);
+                        setHasRedaction(info.hasRedaction);
+                      }}
                     />
                   </div>
                   {showLoader && (
@@ -708,29 +748,64 @@ export default function InpaintTab({
                   )}
                   {result && !showLoader && (
                     <div className="panel inpaint-result">
-                      <div className="seg" role="group" aria-label="Result view">
+                      <div
+                        className={"seg" + (rawDiffers ? " seg-3" : "")}
+                        role="group"
+                        aria-label="Result view"
+                      >
                         <button
                           type="button"
-                          className={!showBefore ? "active" : ""}
-                          aria-pressed={!showBefore}
-                          onClick={() => setShowBefore(false)}
+                          className={view === "after" ? "active" : ""}
+                          aria-pressed={view === "after"}
+                          onClick={() => setView("after")}
                         >
                           After
                         </button>
+                        {rawDiffers && (
+                          <button
+                            type="button"
+                            className={view === "raw" ? "active" : ""}
+                            aria-pressed={view === "raw"}
+                            aria-label="Raw model output"
+                            onClick={() => setView("raw")}
+                          >
+                            Raw
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className={showBefore ? "active" : ""}
-                          aria-pressed={showBefore}
-                          onClick={() => setShowBefore(true)}
+                          className={view === "before" ? "active" : ""}
+                          aria-pressed={view === "before"}
+                          onClick={() => setView("before")}
                         >
                           Before
                         </button>
                       </div>
-                      <img
-                        className="inpaint-result-img"
-                        src={showBefore ? result.beforeUrl : result.gen.imageUrl}
-                        alt={showBefore ? "Original source before inpainting" : "Inpainted result"}
-                      />
+                      <div
+                        className="inpaint-result-stage"
+                        style={
+                          {
+                            "--loader-ar":
+                              sourceDims && sourceDims.h > 0 ? sourceDims.w / sourceDims.h : 1,
+                            "--loader-w": loaderW != null ? `${loaderW}px` : undefined,
+                          } as CSSProperties
+                        }
+                      >
+                        <img
+                          className="inpaint-result-img"
+                          src={viewedUrl}
+                          alt={
+                            view === "raw"
+                              ? "Raw model output"
+                              : view === "before"
+                                ? "Original source before inpainting"
+                                : "Inpainted result"
+                          }
+                        />
+                      </div>
+                      {view === "raw" && (
+                        <p className="inpaint-help">Raw model output — not saved in the library.</p>
+                      )}
                       <div className="lb-actions">
                         <button type="button" className="btn btn-small" onClick={reuseResult}>
                           <BrushIcon size={14} /> Use as new source
@@ -739,7 +814,7 @@ export default function InpaintTab({
                           type="button"
                           className="btn btn-small"
                           onClick={() =>
-                            downloadDataUrl(result.gen.imageUrl, `imaginegenie-${result.gen.id.slice(0, 8)}.png`)
+                            downloadDataUrl(viewedUrl, `imaginegenie-${result.gen.id.slice(0, 8)}.png`)
                           }
                         >
                           <DownloadIcon size={14} /> PNG
@@ -805,7 +880,7 @@ export default function InpaintTab({
             setPickerOpen(false);
             setSource(s);
             setResult(null);
-            setShowBefore(false);
+            setView("after");
           }}
           onClose={() => setPickerOpen(false)}
         />

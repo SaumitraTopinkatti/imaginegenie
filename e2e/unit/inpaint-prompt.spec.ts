@@ -67,6 +67,59 @@ test("zero extra refs leaves the prompt byte-identical", () => {
   }
 });
 
+test("redacted false/omitted is byte-identical to the unredacted prompt", () => {
+  for (const includeOriginal of [true, false]) {
+    const base = buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal });
+    expect(
+      buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal, redacted: false })
+    ).toBe(base);
+    expect(
+      buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal, redacted: undefined })
+    ).toBe(base);
+  }
+});
+
+test("redacted adds the withheld clause and rewrites the wording", () => {
+  const a = buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal: true, redacted: true });
+  expect(a).toContain("Flat black (#000000) areas are withheld content");
+  expect(a).toContain("replace this with a basketball");
+  // A no longer talks about a clean original when areas are withheld.
+  expect(a).not.toContain("clean original image");
+  expect(a).toContain("first, the original image (withheld areas filled flat black)");
+  expect(a.length).toBeLessThan(1800);
+
+  const b = buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal: false, redacted: true });
+  expect(b).toContain("Flat black (#000000) areas are withheld content");
+  expect(b).toContain("other areas are filled flat black");
+  expect(b).toContain("the red overlay gone");
+  expect(b).not.toMatch(/first|second/);
+  expect(b.length).toBeLessThan(1800);
+
+  // The clause is a trailing-space sentence: not glued to the next sentence.
+  expect(a).toContain("not masked. \u201Cthis\u201D");
+  expect(b).toContain("not masked. \u201Cthis\u201D");
+});
+
+test("redaction keeps extra-ref wording ordinal-safe for both variants", () => {
+  const a = buildInpaintPrompt({
+    instruction: "replace this with a basketball",
+    includeOriginal: true,
+    extraRefs: 2,
+    redacted: true,
+  });
+  expect(a).toContain("The last 2 attached images are extra references for the red area only");
+  expect(a).toMatch(/User instruction: «replace this with a basketball»$/);
+
+  const b = buildInpaintPrompt({
+    instruction: "replace this with a basketball",
+    includeOriginal: false,
+    extraRefs: 1,
+    redacted: true,
+  });
+  expect(b).toContain("The last attached image is an extra reference for the red area only");
+  expect(b).toMatch(/User instruction: «replace this with a basketball»$/);
+});
+
 test("extra refs: ordinal-safe wording for both variants, instruction stays last", () => {
   const a = buildInpaintPrompt({ instruction: "replace this with a basketball", includeOriginal: true, extraRefs: 1 });
   expect(a).toContain("The last attached image is an extra reference for the red area only");

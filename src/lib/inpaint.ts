@@ -11,6 +11,8 @@ import { MODELS } from "./models";
 
 /** Pure red selection marker, painted opaque offscreen (D2). */
 export const MASK_COLOR = "#FF0000";
+/** Flat black used to withhold a redacted area from the model. */
+export const REDACT_COLOR = "#000000";
 /** Translucency applied only when displaying/exporting the marked copy. */
 export const MASK_ALPHA = 0.5;
 /** Long-side working-grid cap (D3). */
@@ -34,6 +36,8 @@ export interface InpaintPromptInput {
   includeOriginal: boolean;
   /** User reference images appended after the base images (0/absent = none). */
   extraRefs?: number;
+  /** True when the sent originals hide redacted areas as flat black. */
+  redacted?: boolean;
 }
 
 /**
@@ -55,17 +59,30 @@ function extraRefLine(n: number): string {
 export function buildInpaintPrompt(input: InpaintPromptInput): string {
   const instruction = normalizeInstruction(input.instruction);
   const extra = extraRefLine(input.extraRefs ?? 0);
+  const redacted = input.redacted === true;
+  // Withheld-area clause: only present when the sent originals hide content.
+  const withheld = redacted
+    ? `Flat black (${REDACT_COLOR}) areas are withheld content, not scene: do not infer, describe or reconstruct what is under them. Keep each one exactly in place and in shape, flat black with crisp edges; they never overlap the red area and are not part of the edit. Dark areas elsewhere in the scene are not masked. `
+    : "";
   if (input.includeOriginal) {
     return (
       "INPAINTING EDIT. Two images of the same scene with identical framing are attached: " +
-      "first, the clean original image; second, a copy of it where one or more areas are covered " +
+      (redacted
+        ? "first, the original image (withheld areas filled flat black); second, a copy of it where the same withheld areas stay flat black and one or more other areas are covered "
+        : "first, the clean original image; second, a copy of it where one or more areas are covered ") +
       `by a semi-transparent pure red (${MASK_COLOR}) overlay. The red overlay is only a selection ` +
       "marker — it is not part of the scene. " +
-      "Apply the user's instruction ONLY inside the red-marked area and return the edited clean image. " +
+      "Apply the user's instruction ONLY inside the red-marked area and " +
+      (redacted ? "return the edited image. " : "return the edited clean image. ") +
       extra +
+      withheld +
       "\u201Cthis\u201D, \u201Cit\u201D, \u201Cthat\u201D, \u201Cthese\u201D, \u201Chere\u201D in the instruction " +
-      "refer to whatever lies under the red overlay (clearly visible, untinted, in the clean original). " +
-      "Outside the red area, keep the clean original exactly: same composition, framing, camera angle, " +
+      "refer to whatever lies under the red overlay " +
+      (redacted
+        ? "(clearly visible, untinted, in the original image). "
+        : "(clearly visible, untinted, in the clean original). ") +
+      (redacted ? "Outside the red area, keep the original exactly: " : "Outside the red area, keep the clean original exactly: ") +
+      "same composition, framing, camera angle, " +
       "subjects, colours, lighting, text and fine detail. Do not crop, zoom, shift or restyle. " +
       "Inside the area, blend seamlessly: match perspective, scale, lighting, shadows, reflections, " +
       "texture, grain and art style. " +
@@ -77,11 +94,15 @@ export function buildInpaintPrompt(input: InpaintPromptInput): string {
   }
   return (
     "INPAINTING EDIT. One image is attached: a scene where one or more areas are covered " +
-    `by a semi-transparent pure red (${MASK_COLOR}) overlay. The red overlay is only a selection ` +
+    `by a semi-transparent pure red (${MASK_COLOR}) overlay` +
+    (redacted
+      ? " and other areas are filled flat black. The red overlay is only a selection "
+      : ". The red overlay is only a selection ") +
     "marker — it is not part of the scene; the content underneath stays visible through the tint. " +
     "Apply the user's instruction ONLY inside the red-marked area and return the edited image with " +
-    "the overlay gone. " +
+    (redacted ? "the red overlay gone. " : "the overlay gone. ") +
     extra +
+    withheld +
     "\u201Cthis\u201D, \u201Cit\u201D, \u201Cthat\u201D, \u201Cthese\u201D, \u201Chere\u201D in the instruction " +
     "refer to whatever lies under the red overlay. " +
     "Outside the red area, keep the image exactly: same composition, framing, camera angle, " +
@@ -140,29 +161,30 @@ function loadImage(url: string): Promise<HTMLImageElement> {
   return img.decode().then(() => img);
 }
 
-/**
- * Pixel-preserving composite (D8): the saved image is the original outside
- * the mask and the model output inside a dilated + feathered mask. The model
- * always re-renders the whole frame, so without this colour/detail drift
- * outside the mask is unavoidable.
- *
- * `originalUrl`/`outputUrl` are data URLs; `mask` is the opaque-red binary
- * mask at the working grid (same dimensions as the original export).
- */
-export async function compositeInpaint(
-  originalUrl: string,
-  outputUrl: string,
-  mask: HTMLCanvasElement,
-  opts?: { dilateFrac?: number; featherPx?: number }
-): Promise<string> {
-  const [original, output] = await Promise.all([loadImage(originalUrl), loadImage(outputUrl)]);
-  const W = original.naturalWidth || mask.width;
-  const H = original.naturalHeight || mask.height;
-  const short = Math.min(W, H);
-  const dilateR = Math.max(1, Math.round(short * (opts?.dilateFrac ?? 0.0125)));
-  const feather = Math.max(1, Math.round(opts?.featherPx ?? Math.max(2, short * 0.004)));
+/** True when any pixel of the mask carries alpha (full-resolution scan). */
+export function maskHasAlpha(mask: HTMLCanvasElement): boolean {
+  const ctx = mask.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return false;
+  const data = ctx.getImageData(0, 0, mask.width, mask.height).data;
+  for (let i = 3; i < data.length; i += 4) if (data[i] > 0) return true;
+  return false;
+}
 
-  // 1. Dilate: union of 8 shifted copies so the model's blended edge is inside.
+/**
+ * Dilate a mask (union of 8 shifted copies so the model's blended edge is
+ * inside) then feather it. Normalizes the mask to the export grid first.
+ */
+function dilateFeather(
+  mask: HTMLCanvasElement,
+  W: number,
+  H: number,
+  dilateFrac: number,
+  featherPx: number
+): HTMLCanvasElement {
+  const short = Math.min(W, H);
+  const dilateR = Math.max(1, Math.round(short * dilateFrac));
+  const feather = Math.max(1, Math.round(featherPx));
+
   const src = document.createElement("canvas");
   src.width = W;
   src.height = H;
@@ -184,7 +206,7 @@ export async function compositeInpaint(
   for (const [dx, dy] of steps) dctx.drawImage(src, dx * dilateR, dy * dilateR);
   dctx.globalCompositeOperation = "source-over";
 
-  // 2. Feather. ctx.filter=blur where supported; downscale/upscale fallback
+  // Feather. ctx.filter=blur where supported; downscale/upscale fallback
   // (older Safari) which softens via smoothing.
   const feathered = document.createElement("canvas");
   feathered.width = W;
@@ -205,23 +227,69 @@ export async function compositeInpaint(
     fctx.imageSmoothingEnabled = true;
     fctx.drawImage(tiny, 0, 0, W, H);
   }
+  return feathered;
+}
 
-  // 3. Output clipped to the feathered mask, drawn over the original.
+/** Paste `source` over `base`, clipped to a feathered mask. */
+function pasteClipped(
+  base: CanvasRenderingContext2D,
+  source: HTMLImageElement,
+  feathered: HTMLCanvasElement,
+  W: number,
+  H: number
+): void {
   const clipped = document.createElement("canvas");
   clipped.width = W;
   clipped.height = H;
   const cctx = clipped.getContext("2d");
   if (!cctx) throw new Error("Canvas not available.");
-  cctx.drawImage(output, 0, 0, W, H);
+  cctx.drawImage(source, 0, 0, W, H);
   cctx.globalCompositeOperation = "destination-in";
   cctx.drawImage(feathered, 0, 0);
+  base.drawImage(clipped, 0, 0);
+}
+
+export interface InpaintCompositeInput {
+  /** Clean working-grid original. */
+  originalUrl: string;
+  /** Model output. */
+  outputUrl: string;
+  paintMask: HTMLCanvasElement;
+  redactMask?: HTMLCanvasElement | null;
+  pixelExact: boolean;
+}
+
+/**
+ * Pixel-preserving composite (D8): outside the paint mask the saved image is
+ * the original and inside it is the model output. Redaction restore always
+ * runs last, independently of the pixel-exact knob, so withheld pixels come
+ * back from the clean original.
+ *
+ * One canvas, one JPEG encode: with no redaction the pixels are unchanged.
+ */
+export async function compositeInpaint(input: InpaintCompositeInput): Promise<string> {
+  const [original, output] = await Promise.all([loadImage(input.originalUrl), loadImage(input.outputUrl)]);
+  const W = original.naturalWidth || input.paintMask.width;
+  const H = original.naturalHeight || input.paintMask.height;
+  const short = Math.min(W, H);
 
   const out = document.createElement("canvas");
   out.width = W;
   out.height = H;
   const octx = out.getContext("2d");
   if (!octx) throw new Error("Canvas not available.");
-  octx.drawImage(original, 0, 0, W, H);
-  octx.drawImage(clipped, 0, 0);
+  octx.drawImage(input.pixelExact ? original : output, 0, 0, W, H);
+
+  if (input.pixelExact) {
+    const paintFeathered = dilateFeather(input.paintMask, W, H, 0.0125, Math.max(2, short * 0.004));
+    pasteClipped(octx, output, paintFeathered, W, H);
+  }
+
+  // Restore runs last and always, when redaction exists.
+  if (input.redactMask && maskHasAlpha(input.redactMask)) {
+    const redactFeathered = dilateFeather(input.redactMask, W, H, 0.0075, short * 0.0025);
+    pasteClipped(octx, original, redactFeathered, W, H);
+  }
+
   return out.toDataURL("image/jpeg", 0.92);
 }
