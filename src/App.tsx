@@ -1998,7 +1998,7 @@ export default function App() {
               </div>
               {supportsResolution(caps) ? (
                 <div
-                  className={`seg${caps.tiers.length > 3 ? " seg-many" : caps.tiers.length === 3 ? " seg-3" : ""}`}
+                  className={`seg seg-res${caps.tiers.length > 3 ? " seg-many" : caps.tiers.length === 3 ? " seg-3" : ""}`}
                   role="group"
                   aria-labelledby="res-label"
                 >
@@ -2010,7 +2010,7 @@ export default function App() {
                       aria-pressed={resolution === t.id}
                       onClick={() => setResolution(t.id)}
                     >
-                      {t.id} <small>${imagePrice(caps, t.id, quality === "" ? undefined : quality).toFixed(3)} / image</small>
+                      {t.id} <small>{fmtCost(imagePrice(caps, t.id, quality === "" ? undefined : quality))}</small>
                     </button>
                   ))}
                 </div>
@@ -2038,7 +2038,7 @@ export default function App() {
                       aria-pressed={quality === q}
                       onClick={() => setQuality(q)}
                     >
-                      {q === "low" ? "Low" : "High"} <small>${imagePrice(caps, resolution, q).toFixed(3)} / image</small>
+                      {q === "low" ? "Low" : "High"} <small>{fmtCost(imagePrice(caps, resolution, q))}</small>
                     </button>
                   ))}
                 </div>

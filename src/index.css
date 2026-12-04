@@ -357,7 +357,7 @@ select {
 .chip.active { color: var(--accent); font-weight: 600; border-color: var(--accent); background: var(--teal-pale); }
 
 /* resolution */
-.seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .seg.seg-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .seg.seg-many { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .seg button {
@@ -367,6 +367,11 @@ select {
   background: var(--surface); color: var(--text); font-weight: 600; font-size: 13.5px;
 }
 .seg button small { font-family: var(--font-mono); font-size: 12px; font-weight: 400; color: var(--muted); }
+.seg.seg-res button {
+  flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px;
+  height: 54px; padding: 6px 12px;
+}
+.seg.seg-res button small { white-space: nowrap; line-height: 1.2; }
 .seg button:hover:not(.active):not([aria-pressed="true"]) { border-color: var(--accent); background: var(--teal-pale); }
 .seg button.active, .seg button[aria-pressed="true"] { background: var(--teal-pale); border-color: var(--accent); }
 .seg button.active small, .seg button[aria-pressed="true"] small { color: var(--accent); }
