@@ -45,13 +45,53 @@ const ERROR_MESSAGES = {
   502: "bad gateway upstream",
 };
 
-// Mirrors src/lib/models.ts Qwen caps so client bugs surface as real 400s.
-const QWEN_ID = "qwen/qwen-image-3-pro-20260805";
-const QWEN_ASPECTS = [
-  "1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5",
-  "5:4", "9:16", "16:9",
-];
-const QWEN_MAX_REFS = 4;
+// Per-model provider contract shared with the app (e2e/model-contract.json):
+// unknown model, ref min/max, aspects, resolution presence/absence, seed,
+// quality, n===1 — mismatches reject like the real API so client bugs
+// surface as real 400s.
+import { readFileSync } from "node:fs";
+
+const CONTRACT = JSON.parse(
+  readFileSync(new URL("../model-contract.json", import.meta.url), "utf8")
+);
+// Legacy request ids the provider still accepts (resolve to canonical).
+const LEGACY_IDS = {
+  "qwen/qwen-image-3-pro-20260805": "qwen/qwen-image-3-pro",
+  "bytedance-seed/seedream-5-0-pro-20260812": "bytedance-seed/seedream-5-0-pro",
+};
+
+function contractFor(model) {
+  if (CONTRACT[model]) return CONTRACT[model];
+  const canonical = LEGACY_IDS[model];
+  if (canonical && CONTRACT[canonical]) return CONTRACT[canonical];
+  return null;
+}
+
+/** 400 message or null when the body satisfies the model's contract. */
+function contractError(body) {
+  const c = contractFor(body?.model);
+  if (!c) return `model: unknown model (${body?.model})`;
+  const refCount = Array.isArray(body?.input_references) ? body.input_references.length : 0;
+  if (refCount < c.minRefs || refCount > c.maxRefs) {
+    return `input_references: must have between ${c.minRefs} and ${c.maxRefs} items`;
+  }
+  if (!c.aspects.includes(body?.aspect_ratio)) {
+    return `aspect_ratio: not supported (${body?.aspect_ratio})`;
+  }
+  if (c.resolutions.length === 0) {
+    if (body?.resolution !== undefined) return "resolution: not supported by this model";
+  } else if (!c.resolutions.includes(body?.resolution)) {
+    return `resolution: not supported (${body?.resolution})`;
+  }
+  if (body?.seed !== undefined && !c.seed) return "seed: not supported by this model";
+  if (c.quality.length === 0) {
+    if (body?.quality !== undefined) return "quality: not supported by this model";
+  } else if (!c.quality.includes(body?.quality)) {
+    return `quality: not supported (${body?.quality})`;
+  }
+  if (body?.n !== 1) return "n: must be 1";
+  return null;
+}
 
 function parseDirective(prompt) {
   const m = /\[\[mock:([^\]]+)\]\]/.exec(prompt || "");
@@ -228,19 +268,12 @@ const server = createServer(async (req, res) => {
       pushLog();
       return;
     }
-    // Per-model provider caps (Qwen): reject over-cap refs / bad aspects like the real API.
-    if (body?.model === QWEN_ID) {
-      const refCount = Array.isArray(body?.input_references) ? body.input_references.length : 0;
-      if (refCount > QWEN_MAX_REFS) {
-        send(res, 400, { error: { message: "input_references: must have between 0 and 4 items", code: 400 } });
-        pushLog();
-        return;
-      }
-      if (!QWEN_ASPECTS.includes(body?.aspect_ratio)) {
-        send(res, 400, { error: { message: `aspect_ratio: not supported (${body?.aspect_ratio})`, code: 400 } });
-        pushLog();
-        return;
-      }
+    // Per-model provider caps: reject contract violations like the real API.
+    const violation = contractError(body);
+    if (violation) {
+      send(res, 400, { error: { message: violation, code: 400 } });
+      pushLog();
+      return;
     }
     const { scenario, params, via } = scenarioFor(body, auth);
     const counterKey = `${scenario}|${JSON.stringify(params)}|${body?.prompt ?? ""}`;

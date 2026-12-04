@@ -106,6 +106,7 @@ export interface SeedOpts {
     prompt: string;
     aspectRatio?: string;
     resolution?: string;
+    quality?: string;
     cost?: number;
     mediaType?: string;
     refCount?: number;

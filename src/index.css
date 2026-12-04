@@ -358,6 +358,7 @@ select {
 /* resolution */
 .seg { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .seg.seg-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.seg.seg-many { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .seg button {
   border: 1px solid var(--line-strong); border-radius: 10px;
   display: flex; justify-content: space-between; align-items: center;
@@ -368,6 +369,11 @@ select {
 .seg button:hover:not(.active):not([aria-pressed="true"]) { border-color: var(--accent); background: var(--teal-pale); }
 .seg button.active, .seg button[aria-pressed="true"] { background: var(--teal-pale); border-color: var(--accent); }
 .seg button.active small, .seg button[aria-pressed="true"] small { color: var(--accent); }
+/* model helper text under the picker */
+.model-blurb { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.4; }
+.model-source { font-size: 12px; color: var(--muted); margin: 0; }
+/* text-only note for text-to-image models */
+.ref-none { font-size: 12px; color: var(--muted); margin: 0; line-height: 1.4; }
 
 /* count stepper + seed */
 .row2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }

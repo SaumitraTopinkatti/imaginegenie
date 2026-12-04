@@ -20,7 +20,10 @@ export interface SaveGenerationInput {
   /** Exact prompt sent to the provider. */
   prompt: string;
   aspectRatio: string;
-  resolution: string;
+  /** Tier id; absent = model sends no resolution (Recraft flat tier). */
+  resolution?: string;
+  /** Quality value (e.g. FLUX Low/High); absent = model default. */
+  quality?: string;
   cost: number;
   mediaType: string;
   /** Reference data URLs actually sent. */
@@ -50,6 +53,7 @@ export async function saveGeneration(input: SaveGenerationInput): Promise<Genera
     prompt: input.prompt,
     aspectRatio: input.aspectRatio,
     resolution: input.resolution,
+    quality: input.quality,
     cost: input.cost,
     mediaType: input.mediaType,
     refCount: input.refUrls.length,
@@ -66,6 +70,7 @@ export async function saveGeneration(input: SaveGenerationInput): Promise<Genera
     prompt: gen.prompt,
     aspectRatio: gen.aspectRatio,
     resolution: gen.resolution,
+    quality: gen.quality,
     cost: gen.cost,
     mediaType: gen.mediaType,
     refCount: gen.refCount,

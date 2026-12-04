@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import {
   ASPECT_RATIOS,
-  MODEL,
+  buildImageBody,
   generateImage,
   looksLikeOpenRouterKey,
   maskKey,
   normalizeApiKey,
   testKey,
-  type Resolution,
 } from "./lib/openrouter";
 import {
   DEFAULT_MODEL,
   MODELS,
+  imagePrice,
   modelFor,
   nearestSupportedAspect,
+  nearestTierId,
+  refPrice,
+  supportsResolution,
   type ModelCaps,
   type ModelId,
 } from "./lib/models";
@@ -22,6 +25,7 @@ import {
   copyImageDataUrl,
   dataUrlToB64,
   downloadDataUrl,
+  extForMediaType,
   fileToDataUrl,
   isAccepted,
   makeThumb,
@@ -111,7 +115,6 @@ interface RefItem {
   url: string;
 }
 
-const MAX_REFS = 14;
 const MAX_PROMPT = 4000;
 const MAX_COUNT = 4;
 
@@ -132,7 +135,7 @@ function clampCount(n: number): number {
 }
 
 /* Concept shape picker: 8 visual slots up front, the rest behind "More shapes". */
-const MAIN_ASPECTS = ["auto", "1:1", "4:5", "3:4", "9:16", "16:9", "3:2", "21:9"];
+/* Main-aspect grids come from the active model caps (caps.mainAspects). */
 
 function ratioOf(label: string): number {
   if (label === "auto") return 1;
@@ -152,6 +155,39 @@ function shapeBox(label: string): { w: number; h: number; dashed: boolean } {
   return { w, h, dashed: false };
 }
 
+/**
+ * Snap a (aspect, resolution, quality) triple to a model's caps. Used by
+ * switchModel and retryGen so both funnel through one rule: aspect
+ * (auto->1:1 else nearest), nearest sending tier, quality default/keep.
+ */
+function normalizeSelection(
+  caps: ModelCaps,
+  aspect: string,
+  resolution: string,
+  quality: string
+): { aspect: string; resolution: string; quality: string } {
+  let a = aspect;
+  if (!caps.aspects.includes(a)) {
+    a = aspect === "auto" ? "1:1" : nearestSupportedAspect(ratioOf(aspect), 1, caps.aspects);
+    if (!caps.aspects.includes(a)) a = caps.aspects.includes("1:1") ? "1:1" : caps.aspects[0];
+  }
+  let r = resolution;
+  if (supportsResolution(caps)) {
+    if (!caps.tiers.some((t) => t.send && t.id === r)) {
+      r = nearestTierId(caps, r);
+    }
+  } else {
+    r = "";
+  }
+  let q = quality;
+  if (caps.quality) {
+    if (!caps.quality.includes(q)) q = caps.defaultQuality ?? caps.quality[0];
+  } else {
+    q = "";
+  }
+  return { aspect: a, resolution: r, quality: q };
+}
+
 /* Denoise loader grid: long side 16 cells, short side scaled (concept lib cards). */
 function gridDims(label: string): { cols: number; rows: number } {
   const rt = ratioOf(label);
@@ -161,8 +197,6 @@ function gridDims(label: string): { cols: number; rows: number } {
     : { cols: Math.max(4, Math.round(long * rt)), rows: long };
 }
 
-const PRICE_1K = 0.045;
-const PRICE_2K = 0.09;
 const TABS: Array<{ id: TabId; label: string; Icon: (props: { size?: number }) => JSX.Element }> = [
   { id: "studio", label: "Studio", Icon: GalleryIcon },
   { id: "refs", label: "References", Icon: FolderIcon },
@@ -234,7 +268,8 @@ function GenCard({ g, index, reveal = false, onOpen, onRetry, onCopy, onDownload
           {/* Model tag on every card: same tag count per row keeps the grid uniform. */}
           <span className="tag">{modelFor(g.model).short}</span>
           <span className="tag">{g.aspectRatio}</span>
-          <span className="tag">{g.resolution}</span>
+          {g.resolution && <span className="tag">{g.resolution}</span>}
+          {g.quality && <span className="tag">{g.quality}</span>}
           <span className="tag">{g.mediaType.replace("image/", "")}</span>
           {g.refCount > 0 && (
             <span className="tag hl">+{g.refCount} ref</span>
@@ -267,16 +302,16 @@ function GenCard({ g, index, reveal = false, onOpen, onRetry, onCopy, onDownload
             >
               <CopyIcon size={15} />
             </button>
-            <button
-              type="button"
-              className="icon-btn"
-              title={`Download image ${index} PNG`}
-              aria-label={`Download image ${index} PNG`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDownload(g);
-              }}
-            >
+          <button
+            type="button"
+            className="icon-btn"
+            title={`Download image ${index} ${extForMediaType(g.mediaType).toUpperCase()}`}
+            aria-label={`Download image ${index} ${extForMediaType(g.mediaType).toUpperCase()}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDownload(g);
+            }}
+          >
               <DownloadIcon size={15} />
             </button>
             <button
@@ -325,7 +360,8 @@ export default function App() {
   const [modelId, setModelId] = useState<ModelId>(DEFAULT_MODEL);
   const caps = MODELS[modelId];
   const [aspect, setAspect] = useState<string>("auto");
-  const [resolution, setResolution] = useState<Resolution>("1K");
+  const [resolution, setResolution] = useState<string>("1K");
+  const [quality, setQuality] = useState<string>("");
   const [seedStr, setSeedStr] = useState("");
   const [refs, setRefs] = useState<RefItem[]>([]);
   const refSeq = useRef(0);
@@ -642,10 +678,11 @@ export default function App() {
             out.push({
               id: r.id,
               createdAt: r.createdAt,
-              prompt: r.prompt,
-              aspectRatio: r.aspectRatio,
-              resolution: r.resolution,
-              cost: r.cost,
+            prompt: r.prompt,
+            aspectRatio: r.aspectRatio,
+            resolution: r.resolution,
+            quality: r.quality,
+            cost: r.cost,
               mediaType: r.mediaType,
               refCount: r.refCount,
               seed: r.seed,
@@ -756,6 +793,10 @@ export default function App() {
       const list = Array.from(files);
       if (list.length === 0) return;
       const maxRefs = MODELS[modelId].maxRefs;
+      if (maxRefs === 0) {
+        pushToast("err", `${MODELS[modelId].label} is text-to-image only — it takes no references.`);
+        return;
+      }
       if (refs.length + list.length > maxRefs) {
         pushToast("err", `Limit is ${maxRefs} references. Remove some first.`);
         return;
@@ -802,18 +843,29 @@ export default function App() {
 
   const randomSeed = () => setSeedStr(String(Math.floor(Math.random() * 2147483647)));
 
-  /** Model switch: snap unsupported shapes to the nearest supported one; never touch the tray. */
+  /** Model switch: snap unsupported shapes/tiers to the nearest supported ones; never touch the tray. */
   const switchModel = (next: ModelId) => {
     if (next === modelId) return;
     const nextCaps = MODELS[next];
+    const norm = normalizeSelection(nextCaps, aspect, resolution, quality);
     setModelId(next);
-    if (!nextCaps.aspects.includes(aspect)) {
-      const snapped =
-        aspect === "auto"
-          ? "1:1"
-          : nearestSupportedAspect(ratioOf(aspect), 1, nextCaps.aspects);
-      setAspect(snapped);
-      pushToast("info", `Shape ${aspect} isn't supported by ${nextCaps.label} — using ${snapped}.`);
+    if (norm.aspect !== aspect) {
+      setAspect(norm.aspect);
+      pushToast("info", `Shape ${aspect} isn't supported by ${nextCaps.label} — using ${norm.aspect}.`);
+    }
+    if (norm.resolution !== resolution) {
+      setResolution(norm.resolution);
+      if (resolution !== "" && supportsResolution(nextCaps)) {
+        pushToast("info", `Resolution ${resolution} isn't offered by ${nextCaps.label} — using ${norm.resolution}.`);
+      }
+    }
+    if (norm.quality !== quality) setQuality(norm.quality);
+    if (!nextCaps.seed && seedStr.trim() !== "") {
+      setSeedStr("");
+      pushToast("info", `${nextCaps.label} doesn't use seeds — seed cleared.`);
+    }
+    if (nextCaps.maxRefs === 0 && refs.length > 0) {
+      pushToast("info", `${nextCaps.label} is text-to-image only — remove ${refs.length} reference(s) to generate.`);
     }
   };
 
@@ -860,7 +912,8 @@ export default function App() {
         return;
       }
       let seed: number | undefined;
-      if (seedStr.trim() !== "") {
+      const genCaps = MODELS[modelId];
+      if (genCaps.seed && seedStr.trim() !== "") {
         const n = Number(seedStr.trim());
         if (!Number.isInteger(n) || n < 0) {
           setError("Seed must be a whole number (0 or above).");
@@ -868,15 +921,21 @@ export default function App() {
         }
         seed = n;
       }
-      const genCaps = MODELS[modelId];
-      if (refs.length > genCaps.maxRefs) {
-        setError(
-          `${genCaps.label} accepts up to ${genCaps.maxRefs} references — remove ${refs.length - genCaps.maxRefs}. No request was sent.`
-        );
-        return;
-      }
-      if (!genCaps.aspects.includes(aspect)) {
-        setError(`${genCaps.label} does not support shape ${aspect}. Pick another shape. No request was sent.`);
+      const params = {
+        prompt: prompt.trim(),
+        aspect_ratio: aspect,
+        resolution,
+        refs: refs.map((r) => r.url),
+        seed,
+        quality: quality === "" ? undefined : quality,
+        model: genCaps.requestId,
+      };
+      // Preflight: validate the exact body before any slot or POST so an
+      // invalid request surfaces as an error and never hits the network.
+      try {
+        buildImageBody(genCaps, params);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Generation failed.");
         return;
       }
       setError("");
@@ -894,7 +953,9 @@ export default function App() {
           gen: null as Generation | null,
           revealing: false,
           epoch,
-          label: `${aspect} · ${resolution}`,
+          label: [aspect, supportsResolution(genCaps) ? resolution : "", quality]
+            .filter((s) => s !== "")
+            .join(" · "),
         };
       });
       setSlots((prev) => [...prev, ...batch]);
@@ -914,7 +975,6 @@ export default function App() {
           return Math.min(92, Math.max(p + Math.max(1, (92 - p) / 14), floor));
         });
       }, 350);
-      const params = { prompt: prompt.trim(), aspect_ratio: aspect, resolution, refs: refs.map((r) => r.url), seed, model: genCaps.requestId };
       try {
         // Fan out N parallel n=1 requests sharing one AbortController, so one
         // failure (or cancel) never kills the other slots. Single attempt each.
@@ -976,7 +1036,8 @@ export default function App() {
               createdAt: Date.now(),
               prompt: prompt.trim(),
               aspectRatio: aspect,
-              resolution,
+              resolution: supportsResolution(genCaps) ? resolution : undefined,
+              quality: quality === "" ? undefined : quality,
               cost: res.cost,
               mediaType: res.mediaType,
               refCount: refs.length,
@@ -992,6 +1053,7 @@ export default function App() {
               prompt: gen.prompt,
               aspectRatio: gen.aspectRatio,
               resolution: gen.resolution,
+              quality: gen.quality,
               cost: gen.cost,
               mediaType: gen.mediaType,
               refCount: gen.refCount,
@@ -1059,7 +1121,7 @@ export default function App() {
     } finally {
       genLock.current = false;
     }
-  }, [generating, clearing, resolveKey, prompt, aspect, resolution, refs, seedStr, countStr, pushToast, modelId]);
+  }, [generating, clearing, resolveKey, prompt, aspect, resolution, quality, refs, seedStr, countStr, pushToast, modelId]);
 
   const generateRef = useRef(doGenerate);
   generateRef.current = doGenerate;
@@ -1228,15 +1290,19 @@ export default function App() {
   const retryGen = (g: Generation) => {
     setPrompt(g.prompt);
     const restoredCaps = modelFor(g.model);
+    const norm = normalizeSelection(restoredCaps, g.aspectRatio, g.resolution ?? resolution, g.quality ?? "");
     setModelId(restoredCaps.id);
-    setAspect(g.aspectRatio);
-    setResolution((g.resolution === "2K" ? "2K" : "1K") as Resolution);
+    setAspect(norm.aspect);
+    setResolution(norm.resolution);
+    setQuality(norm.quality);
     setSeedStr(g.seed !== undefined ? String(g.seed) : "");
     const restored = (g.refUrls ?? []).slice(0, restoredCaps.maxRefs);
     setRefs(toRefItems(restored));
     setLightbox(null);
     setViewer(null);
-    if (restored.length > 0) {
+    if (restoredCaps.maxRefs === 0) {
+      pushToast("info", "Settings restored (text-to-image only).");
+    } else if (restored.length > 0) {
       pushToast("info", `Settings + ${restored.length} reference(s) restored.`);
     } else {
       pushToast("info", "Settings restored. Add references again if needed.");
@@ -1344,6 +1410,10 @@ export default function App() {
   const reuseRefs = (urls: string[]) => {
     if (urls.length === 0) return;
     const maxRefs = MODELS[modelId].maxRefs;
+    if (maxRefs === 0) {
+      pushToast("err", `${MODELS[modelId].label} is text-to-image only — it takes no references.`);
+      return;
+    }
     const room = maxRefs - refs.length;
     if (room <= 0) {
       pushToast("err", `Reference tray is full (${maxRefs}). Remove some first.`);
@@ -1469,13 +1539,13 @@ export default function App() {
     [filtered, pendingGenIds]
   );
 
-  const estPrice = resolution === "2K" ? caps.price["2K"] : caps.price["1K"];
+  const estPrice = imagePrice(caps, resolution, quality === "" ? undefined : quality);
   const countNum = clampCount(Number.parseInt(countStr, 10) || 1);
   /** Live seed validity (mirrors the generate-time check for AT). */
   const seedInvalid =
     seedStr.trim() !== "" &&
     (!Number.isInteger(Number(seedStr.trim())) || Number(seedStr.trim()) < 0);
-  const estTotal = (estPrice + refs.length * caps.price.perRef) * countNum;
+  const estTotal = (estPrice + refs.length * refPrice(caps, resolution)) * countNum;
   const overRefCap = refs.length > caps.maxRefs;
   const moreAspects = useMemo(
     () => ASPECT_RATIOS.filter((a) => caps.aspects.includes(a) && !caps.mainAspects.includes(a)),
@@ -1499,7 +1569,7 @@ export default function App() {
         onRetry={retryGen}
         onCopy={(url) => void copyImage(url)}
         onDownload={(gen) =>
-          downloadDataUrl(gen.imageUrl, `imaginegenie-${gen.id.slice(0, 8)}.png`)
+          downloadDataUrl(gen.imageUrl, `imaginegenie-${gen.id.slice(0, 8)}.${extForMediaType(gen.mediaType)}`)
         }
         onDelete={setPendingDelete}
       />
@@ -1721,6 +1791,7 @@ export default function App() {
                 value={modelId}
                 onChange={(e) => switchModel(e.target.value as ModelId)}
                 aria-label="Model"
+                aria-describedby="model-blurb model-source"
               >
                 {(Object.values(MODELS) as ModelCaps[]).map((m) => (
                   <option key={m.id} value={m.id}>
@@ -1728,6 +1799,8 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              <p className="model-blurb" id="model-blurb">{caps.bestFor}</p>
+              <p className="model-source" id="model-source">Best-for notes: OpenRouter + provider docs + community tests (ImagineArt, Voyager, TrezaLabs, FontVibe; Dec 2026).</p>
             </div>
 
             <div className="field">
@@ -1797,41 +1870,69 @@ export default function App() {
                   ))}
                 </div>
               )}
-              <button
-                type="button"
-                className="shape-toggle"
-                onClick={() => setShowMoreShapes((s) => !s)}
-              >
-                {showMoreShapes ? "Fewer shapes" : `More shapes (${moreAspects.length})`}
-              </button>
+              {moreAspects.length > 0 && (
+                <button
+                  type="button"
+                  className="shape-toggle"
+                  onClick={() => setShowMoreShapes((s) => !s)}
+                >
+                  {showMoreShapes ? "Fewer shapes" : `More shapes (${moreAspects.length})`}
+                </button>
+              )}
             </div>
 
             <div className="field">
               <div className="field-label">
-                <span id="res-label">Resolution</span>
+                <span id="res-label">{supportsResolution(caps) ? "Resolution" : "Price"}</span>
               </div>
-              <div className="seg" role="group" aria-labelledby="res-label">
-                <button
-                  type="button"
-                  className={resolution === "1K" ? "active" : ""}
-                  aria-pressed={resolution === "1K"}
-                  onClick={() => setResolution("1K")}
+              {supportsResolution(caps) ? (
+                <div
+                  className={`seg${caps.tiers.length > 3 ? " seg-many" : caps.tiers.length === 3 ? " seg-3" : ""}`}
+                  role="group"
+                  aria-labelledby="res-label"
                 >
-                  1K <small>${caps.price["1K"].toFixed(3)} / image</small>
-                </button>
-                <button
-                  type="button"
-                  className={resolution === "2K" ? "active" : ""}
-                  aria-pressed={resolution === "2K"}
-                  onClick={() => setResolution("2K")}
-                >
-                  2K <small>${caps.price["2K"].toFixed(3)} / image</small>
-                </button>
-              </div>
+                  {caps.tiers.filter((t) => t.send).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={resolution === t.id ? "active" : ""}
+                      aria-pressed={resolution === t.id}
+                      onClick={() => setResolution(t.id)}
+                    >
+                      {t.id} <small>${imagePrice(caps, t.id, quality === "" ? undefined : quality).toFixed(3)} / image</small>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="price-hint" role="note">
+                  Flat <b>{fmtCost(imagePrice(caps, ""))}</b> / image · text-to-image only
+                </div>
+              )}
               <div className="price-hint">
                 Estimate: <b>{fmtCost(estTotal)}</b> with {refs.length} ref(s)
               </div>
             </div>
+
+            {caps.quality && (
+              <div className="field">
+                <div className="field-label">
+                  <span id="quality-label">Quality</span>
+                </div>
+                <div className="seg" role="group" aria-labelledby="quality-label">
+                  {caps.quality.map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      className={quality === q ? "active" : ""}
+                      aria-pressed={quality === q}
+                      onClick={() => setQuality(q)}
+                    >
+                      {q === "low" ? "Low" : "High"} <small>${imagePrice(caps, resolution, q).toFixed(3)} / image</small>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="row2">
               <div className="field">
@@ -1863,7 +1964,7 @@ export default function App() {
               <div className="field">
                 <div className="field-label">
                   <label htmlFor="seed">
-                    Seed <span className="opt">optional</span>
+                    Seed <span className="opt">{caps.seed ? "optional" : "not supported"}</span>
                   </label>
                 </div>
                 <div className="seed-row">
@@ -1877,13 +1978,16 @@ export default function App() {
                     aria-describedby={error ? "gen-error" : undefined}
                     placeholder="Random"
                     value={seedStr}
+                    disabled={!caps.seed}
+                    title={caps.seed ? undefined : `${caps.label} doesn't use seeds`}
                     onChange={(e) => setSeedStr(e.target.value)}
                   />
                   <button
                     type="button"
                     className="btn btn-small"
-                    title="Random seed"
+                    title={caps.seed ? "Random seed" : `${caps.label} doesn't use seeds`}
                     aria-label="Random seed"
+                    disabled={!caps.seed}
                     onClick={randomSeed}
                   >
                     <DiceIcon size={15} />
@@ -1898,9 +2002,19 @@ export default function App() {
                 <span className="count">
                   {overRefCap
                     ? `${refs.length} / ${caps.maxRefs} · remove ${refs.length - caps.maxRefs}`
-                    : `${refs.length} / ${caps.maxRefs} · $${caps.price.perRef.toFixed(3)} each`}
+                    : caps.maxRefs === 0
+                      ? "text-to-image only"
+                      : caps.minRefs > 0
+                        ? `${refs.length} / ${caps.maxRefs} · min ${caps.minRefs} · $${refPrice(caps, resolution).toFixed(3)} each`
+                        : refPrice(caps, resolution) > 0
+                          ? `${refs.length} / ${caps.maxRefs} · $${refPrice(caps, resolution).toFixed(3)} each`
+                          : `${refs.length} / ${caps.maxRefs} · included`}
                 </span>
               </div>
+              {caps.maxRefs === 0 ? (
+                <p className="ref-none">{caps.label} is text-to-image only — it takes no references.</p>
+              ) : (
+                <>
               <button
                 type="button"
                 className={dragOver ? "dropzone over" : "dropzone"}
@@ -1935,7 +2049,11 @@ export default function App() {
                   e.target.value = "";
                 }}
               />
-              <div className="ref-slots" aria-hidden="true">
+              <div
+                className="ref-slots"
+                aria-hidden="true"
+                style={{ gridTemplateColumns: `repeat(${Math.max(caps.maxRefs, refs.length, 1)}, minmax(0,1fr))` }}
+              >
                 {Array.from({ length: Math.max(caps.maxRefs, refs.length) }).map((_, i) => (
                   <span key={i} className={i < refs.length ? "full" : undefined} />
                 ))}
@@ -1950,6 +2068,8 @@ export default function App() {
                   {referenceCount > 0 && <span className="tab-count">{referenceCount}</span>}
                 </button>
               </div>
+                </>
+              )}
               {refs.length > 0 && (
                 <div className="ref-grid">
                   {refs.map((r, i) => (
@@ -1994,7 +2114,7 @@ export default function App() {
             <div className="gen-est">
               <span className="lbl">Estimate</span>
               <span className="val">
-                {countNum} × {resolution} {fmtCost(estPrice)} + {refs.length} refs ={" "}
+                {countNum} × {supportsResolution(caps) ? `${resolution} ${fmtCost(estPrice)}` : `flat ${fmtCost(estPrice)}`} + {refs.length} refs ={" "}
                 {fmtCost(estTotal)}
               </span>
             </div>
@@ -2079,7 +2199,7 @@ export default function App() {
                 <span className="kicker">REFS USED</span>
                 <span>
                   <span className="mid">{totals.refs}</span>
-                  <span className="sub">$0.003 per extra image</span>
+                  <span className="sub">provider input-image fees</span>
                 </span>
               </div>
             </section>
@@ -2219,12 +2339,14 @@ export default function App() {
                       src={slots[0].gen.thumbUrl}
                       alt={slots[0].gen.prompt.slice(0, 80) || "Generated image"}
                     />
-                    <div className="gen-caption" style={{ marginTop: 12 }}>
-                      <span className="gen-meta r-prompt">{slots[0].gen.prompt}</span>
-                      <span className="gen-meta r-meta">
-                        {slots[0].gen.aspectRatio} · {slots[0].gen.resolution}
-                      </span>
-                    </div>
+                      <div className="gen-caption" style={{ marginTop: 12 }}>
+                        <span className="gen-meta r-prompt">{slots[0].gen.prompt}</span>
+                        <span className="gen-meta r-meta">
+                          {[slots[0].gen.aspectRatio, slots[0].gen.resolution, slots[0].gen.quality]
+                            .filter((s): s is string => !!s)
+                            .join(" · ")}
+                        </span>
+                      </div>
                   </div>
                 ) : (
                   <>
@@ -2270,9 +2392,9 @@ export default function App() {
                     onOpen={setLightbox}
                     onRetry={retryGen}
                     onCopy={(url) => void copyImage(url)}
-                    onDownload={(gen) =>
-                      downloadDataUrl(gen.imageUrl, `imaginegenie-${gen.id.slice(0, 8)}.png`)
-                    }
+                  onDownload={(gen) =>
+                    downloadDataUrl(gen.imageUrl, `imaginegenie-${gen.id.slice(0, 8)}.${extForMediaType(gen.mediaType)}`)
+                  }
                     onDelete={setPendingDelete}
                   />
                 ))}
@@ -2405,10 +2527,18 @@ export default function App() {
                   <small>Aspect</small>
                   <b>{lightbox.aspectRatio}</b>
                 </div>
-                <div className="lb-stat">
-                  <small>Resolution</small>
-                  <b>{lightbox.resolution}</b>
-                </div>
+                {lightbox.resolution && (
+                  <div className="lb-stat">
+                    <small>Resolution</small>
+                    <b>{lightbox.resolution}</b>
+                  </div>
+                )}
+                {lightbox.quality && (
+                  <div className="lb-stat">
+                    <small>Quality</small>
+                    <b>{lightbox.quality}</b>
+                  </div>
+                )}
                 <div className="lb-stat">
                   <small>Type</small>
                   <b>{lightbox.mediaType}</b>
@@ -2512,11 +2642,12 @@ export default function App() {
                 <button
                   type="button"
                   className="btn btn-small"
+                  title={`Download ${extForMediaType(lightbox.mediaType).toUpperCase()}`}
                   onClick={() =>
-                    downloadDataUrl(lightbox.imageUrl, `imaginegenie-${lightbox.id.slice(0, 8)}.png`)
+                    downloadDataUrl(lightbox.imageUrl, `imaginegenie-${lightbox.id.slice(0, 8)}.${extForMediaType(lightbox.mediaType)}`)
                   }
                 >
-                  <DownloadIcon size={14} /> PNG
+                  <DownloadIcon size={14} /> {extForMediaType(lightbox.mediaType).toUpperCase()}
                 </button>
                 <button
                   type="button"

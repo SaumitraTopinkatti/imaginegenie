@@ -22,7 +22,9 @@ export interface StoredRecord {
   createdAt: number;
   prompt: string;
   aspectRatio: string;
-  resolution: string;
+  resolution?: string;
+  /** Quality value (e.g. FLUX Low/High); absent = model default. */
+  quality?: string;
   cost: number;
   mediaType: string;
   refCount: number;

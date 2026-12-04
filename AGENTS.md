@@ -1,6 +1,6 @@
 # AGENTS.md — imaginegenie
 
-Single-user AI image studio (Vite + React 18 + TS). Prompt → OpenRouter (`POST /images`) → encrypted local library. Studio offers Seedream 5.0 Pro (default) + Qwen Image 3 Pro; Inpaint stays Seedream-only.
+Single-user AI image studio (Vite + React 18 + TS). Prompt → OpenRouter (`POST /images`) → encrypted local library. Studio offers 7 image models (Seedream 5.0 Pro default, Seedream 5.5, Qwen Image 3 Pro, FLUX 3.1, Riverflow v2.6 Pro, Krea K3 Edit, Recraft V4.1 Flash V2) with per-model caps/params/pricing in `src/lib/models.ts` and attributed "Best for" helper text under the picker; Inpaint stays Seedream-only.
 
 ## Commands
 
@@ -39,6 +39,7 @@ Single-user AI image studio (Vite + React 18 + TS). Prompt → OpenRouter (`POST
 - Theme (`src/lib/theme.ts`): pref `system` (default) | `light` | `dark` in localStorage `imaginegenie-theme` (non-secret; API key never goes there). Resolved value on `<html data-theme>`; header `theme-btn` cycles System → Light → Dark (>460px; at ≤460px it is `display:none` and the same control is `drawer-theme-btn` in the drawer foot, outside the Sections links). `public/theme-init.js` is a classic sync script in `<head>` (before the bundle) that sets `data-theme` before first paint — it stays an external file because CSP is `script-src 'self'` (no inline script, no hashes). Keep its key + resolve order in step with `theme.ts`. `MASK_COLOR` (`#FF0000`, inpaint prompt contract) is never themed. Canvas colours read tokens (`DenoiseFrame` reads `--pixel`).
 - `src/components/icons.tsx` — all icons.
 - `src/lib/openrouter.ts` — `MODEL` / `MODEL_ENDPOINT_SLUG` constants + API calls. `src/lib/models.ts` — per-model caps table (`MODELS`, `DEFAULT_MODEL = "seedream"`, `modelFor()`): aspects, ref caps, prices, request ids. All model knowledge lives here; no scattered `if (qwen)`. Records carry `model?` (absent = Seedream). `src/lib/images.ts` — image helpers. `src/lib/secureStore.ts` — AES-GCM IndexedDB store (generations + references); key held in memory only.
+- 7-model caps live in `src/lib/models.ts`; `buildImageBody` sends only supported keys. Krea K3 Edit is edit-only (min 1 ref), Recraft V4.1 Flash V2 is text-to-image only (no refs/resolution), FLUX has Low/High quality (persisted on records), Riverflow has a 4.5MB request cap. `e2e/model-contract.json` mirrors caps and is drift-tested by `e2e/unit/models.spec.ts`.
 - Generation reveal rule: a pending slot reuses the **same card node** (`Slot {key, gen, revealing, epoch}`, merge after 1100ms, epoch-guarded). Never unmount/remount the card between loader and image or the reveal sequence breaks.
 - Image count (1–4) is a **parallel fan-out of `n: 1` calls** (`src/lib/openrouter.ts` hardcodes `n: 1`). Never request `n > 1`.
 - Clipboard paste is **tab-scoped**: Studio handler returns early unless `tab === "studio"`; ReferencesTab owns library paste. New paste targets must follow the same guard, and must never `preventDefault` text-only pastes.
@@ -48,7 +49,7 @@ Single-user AI image studio (Vite + React 18 + TS). Prompt → OpenRouter (`POST
 ## Money + secrets (hard rules)
 
 - Real OpenRouter image calls cost money. **Ask before any real generation** during dev/verification; verify with mocks/screenshots.
-- **Seedream 5.0 Pro + Qwen Image 3 Pro only.** No further model switches/additions without an explicit request.
+- **7 approved models only (Seedream 5.0 Pro / 5.5, Qwen Image 3 Pro, FLUX 3.1, Riverflow v2.6 Pro, Krea K3 Edit, Recraft V4.1 Flash V2).** No further model switches/additions without an explicit request.
 - API key lives in tab memory + `.env` (`VITE_OPENROUTER_API_KEY`, see `.env.example`). Opt-in "remember" keeps an AES-GCM copy in IndexedDB (`openrouter-key` in `secureStore.ts`), decrypted only for viewing / Test / Generate via `resolveKey`, working copy dropped on modal close. Pasted keys auto-clean (`normalizeApiKey`: trim, strip `Bearer `/quotes/whitespace) at input/load/resolve/persist — stored value is always clean; odd shape warns, never blocks. Test is truthful: `GET /key` (label + `limit_remaining`), never the models endpoint. Never `sessionStorage`/plaintext at rest, never commit/log/print keys; clear test keys after use. `output-*.png`, `.env*`, `a11y/axe-results.json` are gitignored.
 
 ## Design conventions (don't regress)

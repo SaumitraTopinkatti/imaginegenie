@@ -547,6 +547,7 @@ export interface E2eSeedRecord {
   prompt: string;
   aspectRatio?: string;
   resolution?: string;
+  quality?: string;
   cost?: number;
   mediaType?: string;
   refCount?: number;
@@ -595,6 +596,7 @@ async function e2eSeed(seed: {
       prompt: r.prompt,
       aspectRatio: r.aspectRatio ?? "1:1",
       resolution: r.resolution ?? "1K",
+      quality: r.quality,
       cost: r.cost ?? 0.045,
       mediaType: r.mediaType ?? "image/png",
       refCount: r.refCount ?? 0,

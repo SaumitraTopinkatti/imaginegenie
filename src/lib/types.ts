@@ -24,7 +24,10 @@ export interface Generation {
   /** Exact prompt sent to the provider (for inpaint: the wrapped prompt). */
   prompt: string;
   aspectRatio: string;
-  resolution: string;
+  /** Tier id; absent = model sends no resolution (Recraft flat tier). */
+  resolution?: string;
+  /** Quality value (e.g. FLUX Low/High); absent = model default. */
+  quality?: string;
   cost: number;
   mediaType: string;
   refCount: number;

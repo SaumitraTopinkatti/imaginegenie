@@ -4,8 +4,8 @@ import SourcePicker from "./SourcePicker";
 import DenoiseFrame from "./DenoiseFrame";
 import type { Generation, InpaintSource } from "../lib/types";
 import { generateImage, type Resolution } from "../lib/openrouter";
-import { MODELS } from "../lib/models";
-import { b64ToDataUrl, copyImageDataUrl, downloadDataUrl, fileToDataUrl, isAccepted } from "../lib/images";
+import { MODELS, imagePrice } from "../lib/models";
+import { b64ToDataUrl, copyImageDataUrl, downloadDataUrl, extForMediaType, fileToDataUrl, isAccepted } from "../lib/images";
 import { saveGeneration } from "../lib/library";
 import { inpaintSrcParam } from "../lib/route";
 import { replaceUrl } from "../lib/historyLayers";
@@ -611,7 +611,7 @@ export default function InpaintTab({
                     aria-pressed={resolution === "1K"}
                     onClick={() => setResolution("1K")}
                   >
-                    1K <small>${MODELS.seedream.price["1K"].toFixed(3)} / image</small>
+                    1K <small>${imagePrice(MODELS.seedream, "1K").toFixed(3)} / image</small>
                   </button>
                   <button
                     type="button"
@@ -619,7 +619,7 @@ export default function InpaintTab({
                     aria-pressed={resolution === "2K"}
                     onClick={() => setResolution("2K")}
                   >
-                    2K <small>${MODELS.seedream.price["2K"].toFixed(2)} / image</small>
+                    2K <small>${imagePrice(MODELS.seedream, "2K").toFixed(2)} / image</small>
                   </button>
                 </div>
                 {aspectInfo && aspectInfo.error > 0.03 && (
@@ -813,11 +813,12 @@ export default function InpaintTab({
                         <button
                           type="button"
                           className="btn btn-small"
+                          title={`Download ${extForMediaType(result.gen.mediaType).toUpperCase()}`}
                           onClick={() =>
-                            downloadDataUrl(viewedUrl, `imaginegenie-${result.gen.id.slice(0, 8)}.png`)
+                            downloadDataUrl(viewedUrl, `imaginegenie-${result.gen.id.slice(0, 8)}.${extForMediaType(result.gen.mediaType)}`)
                           }
                         >
-                          <DownloadIcon size={14} /> PNG
+                          <DownloadIcon size={14} /> {extForMediaType(result.gen.mediaType).toUpperCase()}
                         </button>
                         <button type="button" className="btn btn-small" onClick={copyResult}>
                           <CopyIcon size={14} /> Copy

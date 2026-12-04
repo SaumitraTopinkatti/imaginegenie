@@ -1,0 +1,59 @@
+{
+  "$comment": "Shared per-model provider contract. e2e/mock-api/server.mjs validates requests against it; e2e/unit/models.spec.ts asserts it matches src/lib/models.ts (no drift). resolutions lists ONLY sending tiers. Mock only — never shipped.",
+  "bytedance-seed/seedream-5-0-pro": {
+    "minRefs": 0,
+    "maxRefs": 14,
+    "aspects": ["1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:19.5", "19.5:9", "9:20", "20:9", "9:21", "21:9", "auto"],
+    "resolutions": ["1K", "2K"],
+    "seed": true,
+    "quality": []
+  },
+  "bytedance-seed/seedream-5-5": {
+    "minRefs": 0,
+    "maxRefs": 10,
+    "aspects": ["1:1", "1:2", "2:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "9:19.5", "19.5:9", "9:20", "20:9", "9:21", "21:9", "auto"],
+    "resolutions": ["1K", "2K"],
+    "seed": true,
+    "quality": []
+  },
+  "qwen/qwen-image-3-pro": {
+    "minRefs": 0,
+    "maxRefs": 3,
+    "aspects": ["1:1", "1:2", "1:4", "2:1", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "9:16", "16:9"],
+    "resolutions": ["1K", "2K"],
+    "seed": true,
+    "quality": []
+  },
+  "black-forest-labs/flux-3-1-image": {
+    "minRefs": 0,
+    "maxRefs": 10,
+    "aspects": ["21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21", "auto"],
+    "resolutions": ["1K", "1.5K", "2K", "2.5K", "3.5K", "4K"],
+    "seed": false,
+    "quality": ["low", "high"]
+  },
+  "sourceful/riverflow-v2.6-pro": {
+    "minRefs": 0,
+    "maxRefs": 10,
+    "aspects": ["1:1", "4:3", "3:4", "3:2", "2:3", "5:4", "4:5", "16:9", "9:16", "21:9", "auto"],
+    "resolutions": ["1K", "2K", "4K"],
+    "seed": false,
+    "quality": []
+  },
+  "krea/k3-edit": {
+    "minRefs": 1,
+    "maxRefs": 8,
+    "aspects": ["1:1", "4:3", "3:2", "16:9", "4:5", "2:3", "9:16"],
+    "resolutions": ["1K", "2K"],
+    "seed": true,
+    "quality": []
+  },
+  "recraft/recraft-v4.1-flash-v2": {
+    "minRefs": 0,
+    "maxRefs": 0,
+    "aspects": ["1:1", "2:1", "1:2", "3:2", "2:3", "4:3", "3:4", "5:4", "4:5", "16:9", "9:16", "auto"],
+    "resolutions": [],
+    "seed": false,
+    "quality": []
+  }
+}

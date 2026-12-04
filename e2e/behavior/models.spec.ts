@@ -1,4 +1,5 @@
-// Dual-model behavior: Seedream default + Qwen alongside. Roles/names only.
+// Multi-model behavior: Studio offers 7 OpenRouter image models with
+// per-model caps, controls and request shapes. Roles/names only.
 import type { Page } from "@playwright/test";
 import {
   test,
@@ -17,7 +18,12 @@ import {
 import { pngDataUrl } from "../mock-api/png.mjs";
 
 const SEEDREAM_ID = "bytedance-seed/seedream-5-0-pro";
-const QWEN_ID = "qwen/qwen-image-3-pro-20260805";
+const SEEDREAM55_ID = "bytedance-seed/seedream-5-5";
+const QWEN_ID = "qwen/qwen-image-3-pro";
+const FLUX_ID = "black-forest-labs/flux-3-1-image";
+const RIVERFLOW_ID = "sourceful/riverflow-v2.6-pro";
+const KREA_ID = "krea/k3-edit";
+const RECRAFT_ID = "recraft/recraft-v4.1-flash-v2";
 
 async function generate(app: Page, prompt: string) {
   await ensureComposerOpen(app);
@@ -25,16 +31,16 @@ async function generate(app: Page, prompt: string) {
   await app.getByRole("button", { name: /Generate/ }).click();
 }
 
-async function selectModel(app: Page, id: "seedream" | "qwen") {
+async function selectModel(app: Page, id: string) {
   await ensureComposerOpen(app);
-  await app.getByLabel("Model").selectOption(id);
+  await app.getByLabel("Model", { exact: true }).selectOption(id);
 }
 
 test("default is Seedream on load", async ({ app }) => {
   const m = marker("model-default");
   await fillKey(app, "sk-or-test-ok");
   await ensureComposerOpen(app);
-  await expect(app.getByLabel("Model")).toHaveValue("seedream");
+  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
   await generate(app, `default model ${m}`);
   await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 15000 });
   const reqs = await loggedWithPrompt(m);
@@ -98,7 +104,7 @@ test("Qwen over-cap refs: blocked before POST, tray kept", async ({ app }) => {
   const m = marker("model-overcap");
   await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`over cap ${m}`);
   await app.getByRole("button", { name: /Generate/ }).click();
-  await expect(app.locator("#gen-error")).toContainText("up to 4 references", { timeout: 8000 });
+  await expect(app.locator("#gen-error")).toContainText("up to 3 references", { timeout: 8000 });
   expect(await loggedWithPrompt(m)).toHaveLength(0);
   // Tray untouched: switching back to Seedream unblocks.
   await selectModel(app, "seedream");
@@ -107,6 +113,174 @@ test("Qwen over-cap refs: blocked before POST, tray kept", async ({ app }) => {
   const reqs = await loggedWithPrompt(m);
   expect(reqs).toHaveLength(1);
   expect((reqs[0].body as Record<string, unknown>).model).toBe(SEEDREAM_ID);
+});
+
+test("Qwen aspect grid: 1:4/4:1 in more, no 21:9", async ({ app }) => {
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await selectModel(app, "qwen");
+  await expect(app.getByRole("button", { name: "More shapes (5)" })).toBeVisible({ timeout: 8000 });
+  await app.getByRole("button", { name: "More shapes (5)" }).click();
+  await expect(app.getByRole("button", { name: "1:4", exact: true })).toBeVisible();
+  await expect(app.getByRole("button", { name: "4:1", exact: true })).toBeVisible();
+  await expect(app.getByRole("button", { name: "Aspect ratio 21:9" })).toHaveCount(0);
+});
+
+test("model request contract table", async ({ app }) => {
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  const cases: Array<{
+    id: string;
+    model: string;
+    aspect: string;
+    resolution?: string;
+    quality?: string;
+  }> = [
+    { id: "seedream", model: SEEDREAM_ID, aspect: "auto", resolution: "1K" },
+    { id: "seedream55", model: SEEDREAM55_ID, aspect: "auto", resolution: "1K" },
+    { id: "qwen", model: QWEN_ID, aspect: "1:1", resolution: "1K" },
+    { id: "riverflow", model: RIVERFLOW_ID, aspect: "1:1", resolution: "1K" },
+    { id: "flux", model: FLUX_ID, aspect: "1:1", resolution: "1K", quality: "low" },
+    { id: "recraft", model: RECRAFT_ID, aspect: "1:1", resolution: undefined },
+  ];
+  for (const c of cases) {
+    const m = marker(`model-table-${c.id}`);
+    // The drawer closes after each success on mobile: reopen every round.
+    await ensureComposerOpen(app);
+    await app.getByLabel("Model", { exact: true }).selectOption(c.id);
+    await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`contract ${c.id} ${m}`);
+    await app.getByRole("button", { name: /Generate/ }).click();
+    // Toasts linger: scope to the newest one.
+    await expect(app.locator(".toasts").getByText("Image ready").last()).toBeVisible({ timeout: 15000 });
+    const reqs = await loggedWithPrompt(m);
+    expect(reqs, c.id).toHaveLength(1);
+    const b = reqs[0].body as Record<string, unknown>;
+    expect(b.model, `${c.id} model`).toBe(c.model);
+    expect(b.n, `${c.id} n`).toBe(1);
+    expect(b.aspect_ratio, `${c.id} aspect`).toBe(c.aspect);
+    if (c.resolution === undefined) {
+      expect("resolution" in b, `${c.id} no resolution`).toBe(false);
+    } else {
+      expect(b.resolution, `${c.id} resolution`).toBe(c.resolution);
+    }
+    if (c.quality === undefined) {
+      expect("quality" in b, `${c.id} no quality`).toBe(false);
+    } else {
+      expect(b.quality, `${c.id} quality`).toBe(c.quality);
+    }
+    expect("seed" in b, `${c.id} no seed`).toBe(false);
+    expect("input_references" in b, `${c.id} no refs`).toBe(false);
+  }
+});
+
+test("FLUX quality, seedless and 4K", async ({ app }) => {
+  const m = marker("model-flux");
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByLabel("Seed (optional)").fill("5");
+  await selectModel(app, "flux");
+  // Seedless: seed cleared with a toast, input + dice disabled.
+  await expect(app.locator(".toasts").getByText(/doesn't use seeds/)).toBeVisible({ timeout: 8000 });
+  await expect(app.getByLabel("Seed (optional)")).toBeDisabled();
+  await expect(app.getByRole("button", { name: "Random seed" })).toBeDisabled();
+  // Quality defaults to Low; switch High + 4K.
+  await expect(app.getByRole("button", { name: /^Low/ })).toHaveAttribute("aria-pressed", "true");
+  await app.getByRole("button", { name: /^High/ }).click();
+  await app.getByRole("button", { name: /^4K/ }).click();
+  await generate(app, `flux high ${m}`);
+  await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 15000 });
+  const reqs = await loggedWithPrompt(m);
+  expect(reqs).toHaveLength(1);
+  const b = reqs[0].body as Record<string, unknown>;
+  expect(b.model).toBe(FLUX_ID);
+  expect(b.resolution).toBe("4K");
+  expect(b.quality).toBe("high");
+  expect("seed" in b).toBe(false);
+  expect(b.n).toBe(1);
+});
+
+test("Riverflow seedless with 4K tier", async ({ app }) => {
+  const m = marker("model-riverflow");
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByLabel("Seed (optional)").fill("9");
+  await selectModel(app, "riverflow");
+  await expect(app.locator(".toasts").getByText(/doesn't use seeds/)).toBeVisible({ timeout: 8000 });
+  await expect(app.getByLabel("Seed (optional)")).toBeDisabled();
+  await app.getByRole("button", { name: /^4K/ }).click();
+  await generate(app, `riverflow 4k ${m}`);
+  await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 15000 });
+  const reqs = await loggedWithPrompt(m);
+  expect(reqs).toHaveLength(1);
+  const b = reqs[0].body as Record<string, unknown>;
+  expect(b.model).toBe(RIVERFLOW_ID);
+  expect(b.resolution).toBe("4K");
+  expect("seed" in b).toBe(false);
+  expect("quality" in b).toBe(false);
+});
+
+test("Krea blocks below min refs, sends with one ref", async ({ app }) => {
+  const m = marker("model-krea");
+  await seedLibrary(app, {
+    records: [{ prompt: "Krea ref anchor", refCount: 1, refImageUrls: [pngDataUrl(64, 64, "solid")] }],
+  });
+  await app.reload();
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await selectModel(app, "krea");
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`krea edit ${m}`);
+  await app.getByRole("button", { name: /Generate/ }).click();
+  await expect(app.locator("#gen-error")).toContainText("at least 1 reference", { timeout: 8000 });
+  expect(await loggedWithPrompt(m)).toHaveLength(0);
+  // Load the seeded ref into the tray via retry, then generate. The open
+  // composer sheet covers the gallery on mobile: dismiss it first.
+  await app.keyboard.press("Escape");
+  await app.locator("#gallery .card").first().getByRole("button", { name: /Retry image/ }).click();
+  await ensureComposerOpen(app);
+  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
+  await selectModel(app, "krea");
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`krea edit ${m}`);
+  await app.getByRole("button", { name: /Generate/ }).click();
+  await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 20000 });
+  const reqs = await loggedWithPrompt(m);
+  expect(reqs).toHaveLength(1);
+  const b = reqs[0].body as Record<string, unknown>;
+  expect(b.model).toBe(KREA_ID);
+  expect(b.resolution).toBe("1K");
+  expect((b.input_references as unknown[])).toHaveLength(1);
+});
+
+test("Recraft blocks stale refs, then text-only succeeds", async ({ app }) => {
+  const m = marker("model-recraft");
+  const refs = [pngDataUrl(48, 48, "solid"), pngDataUrl(49, 49, "solid")];
+  await seedLibrary(app, {
+    records: [{ prompt: "Recraft ref anchor", refCount: 2, refImageUrls: refs }],
+  });
+  await app.reload();
+  await fillKey(app, "sk-or-test-ok");
+  await app.locator("#gallery .card").first().getByRole("button", { name: /Retry image/ }).click();
+  await ensureComposerOpen(app);
+  await selectModel(app, "recraft");
+  await expect(app.locator(".toasts").getByText(/text-to-image only/)).toBeVisible({ timeout: 8000 });
+  // Dropzone, slots and library link hide; the note stays.
+  await expect(app.getByText("takes no references")).toBeVisible();
+  await expect(app.getByRole("button", { name: /Drop, browse/ })).toHaveCount(0);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`recraft draft ${m}`);
+  await app.getByRole("button", { name: /Generate/ }).click();
+  await expect(app.locator("#gen-error")).toContainText("up to 0 references", { timeout: 8000 });
+  expect(await loggedWithPrompt(m)).toHaveLength(0);
+  // Stale thumbs survive (removable): drop them, then generate text-only.
+  await app.getByRole("button", { name: "Remove reference 1" }).click();
+  await app.getByRole("button", { name: "Remove reference 1" }).click();
+  await app.getByRole("button", { name: /Generate/ }).click();
+  await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 20000 });
+  const reqs = await loggedWithPrompt(m);
+  expect(reqs).toHaveLength(1);
+  const b = reqs[0].body as Record<string, unknown>;
+  expect(b.model).toBe(RECRAFT_ID);
+  expect("resolution" in b).toBe(false);
+  expect("input_references" in b).toBe(false);
+  expect("quality" in b).toBe(false);
 });
 
 test("retry restores the record's model", async ({ app }) => {
@@ -122,17 +296,17 @@ test("retry restores the record's model", async ({ app }) => {
   // Cards render newest-first; find each card's retry via its prompt snippet.
   const qwenCard = app.locator("#gallery .card", { hasText: "Qwen seed rec" }).first();
   await qwenCard.getByRole("button", { name: /Retry image/ }).click();
-  await expect(app.getByLabel("Model")).toHaveValue("qwen");
+  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("qwen");
   // Retry opens the composer sheet on mobile: close it before touching another card.
   await app.keyboard.press("Escape");
   const legacyCard = app.locator("#gallery .card", { hasText: "Legacy seed rec" }).first();
   await legacyCard.getByRole("button", { name: /Retry image/ }).click();
-  await expect(app.getByLabel("Model")).toHaveValue("seedream");
+  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
 });
 
 test("card foot pins to the bottom across ragged meta rows", async ({ app }) => {
   // Mixed tag counts (6-tag inpaint + 4-tag plain) must not stagger the
-  // time/buttons row: feet share a top edge within each grid row.
+  // foot: feet share a top edge within each grid row.
   const tallRefs = [pngDataUrl(48, 48, "solid"), pngDataUrl(49, 49, "solid")];
   await seedLibrary(app, {
     records: [

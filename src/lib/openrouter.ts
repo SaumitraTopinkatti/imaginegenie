@@ -1,41 +1,114 @@
-import { DEFAULT_MODEL, MODELS, modelFor } from "./models";
+import {
+  ALL_ASPECTS as MODEL_ASPECTS,
+  MODELS,
+  modelFor,
+  supportsResolution,
+  type ModelCaps,
+} from "./models";
+
+/** Ordered union of every model's aspects (re-exported for the gallery filter). */
+export const ASPECT_RATIOS = MODEL_ASPECTS;
+export { ALL_ASPECTS } from "./models";
 
 export const MODEL = MODELS.seedream.requestId;
 export const MODEL_ENDPOINT_SLUG = "bytedance-seed/seedream-5-0-pro-20260812";
 export const DEFAULT_BASE = "https://openrouter.ai/api/v1";
 
-export const ASPECT_RATIOS = [
-  "1:1",
-  "1:2",
-  "2:1",
-  "2:3",
-  "3:2",
-  "3:4",
-  "4:3",
-  "4:5",
-  "5:4",
-  "9:16",
-  "16:9",
-  "9:19.5",
-  "19.5:9",
-  "9:20",
-  "20:9",
-  "9:21",
-  "21:9",
-  "auto",
-] as const;
-
 export type AspectRatio = (typeof ASPECT_RATIOS)[number];
-export type Resolution = "1K" | "2K";
+/** Tier id as sent (Recraft sends none). Kept as a string alias. */
+export type Resolution = string;
 
-export interface GenerateParams {
+export interface ImageBodyParams {
   prompt: string;
   aspect_ratio: string;
-  resolution: Resolution;
+  /** Tier id; omitted from the body when the model has no sending tier. */
+  resolution?: string;
   refs: string[]; // data URLs or https URLs
   seed?: number;
+  /** FLUX Low/High. Absent = model default. */
+  quality?: string;
   /** Provider request id; defaults to Seedream so old call sites are untouched. */
   model?: string;
+}
+
+export interface GenerateParams extends ImageBodyParams {}
+
+/**
+ * Validate params against caps and build the exact POST body.
+ * Throws (no POST) on: unknown model, bad aspect, unsupported/missing
+ * resolution, seed on a seedless model, bad quality, ref-count violations,
+ * request-byte-cap overflow. Always sets model/prompt/n:1/aspect_ratio.
+ */
+export function buildImageBody(
+  caps: ModelCaps,
+  params: ImageBodyParams
+): Record<string, unknown> {
+  const prompt = params.prompt.trim();
+  if (!prompt) throw new Error("Describe the image first.");
+  if (!caps.aspects.includes(params.aspect_ratio)) {
+    throw new Error(
+      `${caps.label} does not support shape ${params.aspect_ratio}. Pick another shape. No request was sent.`
+    );
+  }
+  const refCount = params.refs.length;
+  if (refCount < caps.minRefs) {
+    throw new Error(
+      caps.minRefs === 1 && caps.maxRefs > 1
+        ? `${caps.label} needs at least 1 reference — add one first. No request was sent.`
+        : `${caps.label} needs at least ${caps.minRefs} references. No request was sent.`
+    );
+  }
+  if (refCount > caps.maxRefs) {
+    throw new Error(
+      `${caps.label} accepts up to ${caps.maxRefs} references — remove ${refCount - caps.maxRefs}. No request was sent.`
+    );
+  }
+  const body: Record<string, unknown> = {
+    model: params.model ?? caps.requestId,
+    prompt: params.prompt,
+    n: 1,
+    aspect_ratio: params.aspect_ratio,
+  };
+  if (supportsResolution(caps)) {
+    const res = params.resolution ?? caps.tiers.find((t) => t.send)?.id ?? caps.tiers[0]?.id;
+    if (res === undefined || res === "" || !caps.tiers.some((t) => t.send && t.id === res)) {
+      throw new Error(`${caps.label} does not offer resolution ${params.resolution ?? "—"}. No request was sent.`);
+    }
+    body.resolution = res;
+  }
+  const seed = params.seed;
+  if (seed !== undefined && !Number.isNaN(seed)) {
+    if (!caps.seed) {
+      throw new Error(`${caps.label} does not support seeds. Clear the seed first. No request was sent.`);
+    }
+    body.seed = seed;
+  }
+  if (caps.quality) {
+    const q = params.quality && params.quality !== "" ? params.quality : caps.defaultQuality;
+    if (q === undefined || !caps.quality.includes(q)) {
+      throw new Error(`${caps.label} needs a quality of ${caps.quality.join(" / ")}. No request was sent.`);
+    }
+    body.quality = q;
+  } else if (params.quality !== undefined && params.quality !== "") {
+    throw new Error(`${caps.label} does not support quality. No request was sent.`);
+  }
+  if (refCount > 0) {
+    body.input_references = params.refs.map((u) => ({
+      type: "image_url",
+      image_url: { url: u },
+    }));
+  }
+  if (caps.maxRequestBytes !== undefined) {
+    const bytes = new TextEncoder().encode(JSON.stringify(body)).length;
+    if (bytes > caps.maxRequestBytes) {
+      const mb = (bytes / 1_000_000).toFixed(1);
+      const capMb = (caps.maxRequestBytes / 1_000_000).toFixed(1);
+      throw new Error(
+        `Request is ~${mb} MB but ${caps.label} accepts at most ${capMb} MB. Remove a reference or use smaller files. No request was sent.`
+      );
+    }
+  }
+  return body;
 }
 
 export interface GenerateResult {
@@ -107,23 +180,7 @@ export async function generateImage(
   const url = `${base()}/images`;
   // Model resolves per call (never a global) so parallel fan-out can't mix models.
   const caps = modelFor(params.model);
-  if (!caps.seed && params.seed !== undefined && !Number.isNaN(params.seed)) {
-    throw new Error(`${caps.label} does not support seeds. Clear the seed first. No request was sent.`);
-  }
-  const body: Record<string, unknown> = {
-    model: params.model ?? MODELS[DEFAULT_MODEL].requestId,
-    prompt: params.prompt,
-    n: 1,
-    aspect_ratio: params.aspect_ratio,
-    resolution: params.resolution,
-  };
-  if (params.seed !== undefined && !Number.isNaN(params.seed)) body.seed = params.seed;
-  if (params.refs.length > 0) {
-    body.input_references = params.refs.map((u) => ({
-      type: "image_url",
-      image_url: { url: u },
-    }));
-  }
+  const body = buildImageBody(caps, params);
   const res = await fetch(url, {
     method: "POST",
     headers: {

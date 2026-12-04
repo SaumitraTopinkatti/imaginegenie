@@ -30,6 +30,17 @@ for (const [w, h] of [[320, 256], [640, 360], [960, 540], [1280, 720]] as Array<
   });
 }
 
+test("320px FLUX composer: 6-tier + quality segs, no h-scroll", async ({ app }) => {
+  await app.setViewportSize({ width: 320, height: 568 });
+  await app.reload();
+  await ensureComposerOpen(app);
+  await app.getByLabel("Model").selectOption("flux");
+  await assertNoPageHScroll(app);
+  await expect(app.getByRole("button", { name: /^4K/ })).toBeVisible();
+  await expect(app.getByRole("button", { name: /^High/ })).toBeVisible();
+  await expect(app.getByRole("button", { name: /Generate/ })).toBeVisible();
+});
+
 test("1.4.12 text spacing: no clipped controls, no page scroll", async ({ app }) => {
   await seedLibrary(app, {
     records: [{ prompt: "Spacing probe with a fairly long prompt snippet for wrapping" }],

@@ -76,6 +76,14 @@ export function b64ToDataUrl(b64: string, mediaType: string): string {
   return `data:${mediaType || "image/png"};base64,${b64}`;
 }
 
+/** File extension for a provider media type (png/jpeg/webp; default png). */
+export function extForMediaType(mediaType?: string): string {
+  const m = (mediaType || "").toLowerCase();
+  if (m.includes("jpeg") || m.includes("jpg")) return "jpg";
+  if (m.includes("webp")) return "webp";
+  return "png";
+}
+
 export function dataUrlToB64(dataUrl: string): string {
   const i = dataUrl.indexOf("base64,");
   return i >= 0 ? dataUrl.slice(i + 7) : dataUrl;

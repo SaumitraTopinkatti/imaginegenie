@@ -7,7 +7,7 @@
  * only a selection marker — the prompt must say so explicitly, in the same
  * colour/alpha the editor exports (shared constants below).
  */
-import { MODELS } from "./models";
+import { MODELS, imagePrice, refPrice } from "./models";
 
 /** Pure red selection marker, painted opaque offscreen (D2). */
 export const MASK_COLOR = "#FF0000";
@@ -20,9 +20,9 @@ export const INPAINT_MAX_DIM = 2048;
 /** Instruction cap enforced by UI counter + normalizer. */
 export const MAX_INSTRUCTION = 1000;
 /** Cost constants mirror the provider pricing used in App (1K/2K + per-ref). */
-export const INPAINT_PRICE_1K = MODELS.seedream.price["1K"];
-export const INPAINT_PRICE_2K = MODELS.seedream.price["2K"];
-export const INPAINT_PRICE_PER_REF = MODELS.seedream.price.perRef;
+export const INPAINT_PRICE_1K = imagePrice(MODELS.seedream, "1K");
+export const INPAINT_PRICE_2K = imagePrice(MODELS.seedream, "2K");
+export const INPAINT_PRICE_PER_REF = refPrice(MODELS.seedream, "1K");
 
 /** Trim + collapse whitespace + cap. Never mangle: no [[...]] stripping
  *  (e2e mock directives ride inside the instruction verbatim). */
@@ -150,8 +150,8 @@ export function nearestAspect(w: number, h: number, aspects: readonly string[] =
   return { ratio: best, error: Math.abs(bestValue - target) / target };
 }
 
-/** Button estimate: resolution price + $0.003 per sent reference. */
-export function inpaintCost(resolution: "1K" | "2K", refCount: number): number {
+/** Button estimate: resolution price + per-ref price at 1K tier for the sent references. */
+export function inpaintCost(resolution: string, refCount: number): number {
   return (resolution === "2K" ? INPAINT_PRICE_2K : INPAINT_PRICE_1K) + refCount * INPAINT_PRICE_PER_REF;
 }
 
