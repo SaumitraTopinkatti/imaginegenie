@@ -486,3 +486,45 @@ test("extra refs survive a tab switch", async ({ app }) => {
   await expect(app.getByText("1 / 12", { exact: true })).toBeVisible();
   await expect(app.getByRole("button", { name: "Remove reference 1" })).toBeVisible();
 });
+
+/** Dispatch a real image paste from the browser context (fetch -> File -> DataTransfer). */
+async function pasteImage(app: Page, dataUrl: string, name = "pasted.png") {
+  await app.evaluate(
+    async ({ url, fileName }: { url: string; fileName: string }) => {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      const file = new File([blob], fileName, { type: "image/png" });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      const e = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(e, "clipboardData", { value: dt });
+      document.dispatchEvent(e);
+    },
+    { url: dataUrl, fileName: name }
+  );
+}
+
+test("pasted images become extra refs; text paste passes through; Studio paste stays out", async ({ app }) => {
+  await paintedInpaint(app, [{ prompt: "Paste source", imageUrl: pngDataUrl(128, 128, "solid") }]);
+  await expect(app.getByText("0 / 12", { exact: true })).toBeVisible();
+  await pasteImage(app, pngDataUrl(40, 40, "gradient"));
+  await expect(app.getByText("1 / 12", { exact: true })).toBeVisible();
+  await expect(app.getByRole("button", { name: "Remove reference 1" })).toBeVisible();
+  // Text-only paste: nothing changes, default never prevented.
+  const textOk = await app.evaluate(() => {
+    const e = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(e, "clipboardData", { value: new DataTransfer() });
+    document.dispatchEvent(e);
+    return !e.defaultPrevented;
+  });
+  expect(textOk).toBe(true);
+  await expect(app.getByText("1 / 12", { exact: true })).toBeVisible();
+  // Studio paste must not leak into the hidden Inpaint tab (no double-add).
+  await gotoTab(app, "studio");
+  await pasteImage(app, pngDataUrl(40, 40, "solid"), "studio-paste.png");
+  await gotoTab(app, "inpaint");
+  await ensureInpaintControlsOpen(app);
+  await expect(app.getByText("1 / 12", { exact: true })).toBeVisible();
+  await expect(app.getByRole("button", { name: "Remove reference 1" })).toBeVisible();
+  await expect(app.getByRole("button", { name: "Remove reference 2" })).toBeHidden();
+});

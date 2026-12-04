@@ -94,7 +94,7 @@ test("garbage key surfaces the 401 copy on Generate", async ({ app }) => {
   const m = marker("key-garbage");
   await fillKey(app, "junk");
   await generateStudio(app, `garbage key ${m}`);
-  await expect(app.locator("#gen-error")).toContainText("Key rejected", { timeout: 10000 });
+  await expect(app.locator(".toasts")).toContainText("Key rejected", { timeout: 10000 });
   const reqs = await loggedWithPrompt(m);
   expect(reqs).toHaveLength(1);
   expect(reqs[0].keyKind).toBe("other");

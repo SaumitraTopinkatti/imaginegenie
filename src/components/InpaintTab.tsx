@@ -31,6 +31,8 @@ export interface InpaintTabProps {
   onConsumeSource: () => void;
   /** Reports source switches so App keeps the deep-link URL in sync (D18). */
   onSourceChange: (src: { kind: string; id?: string } | null) => void;
+  /** Reports run state so App can gate Clear while an inpaint run is active. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 /**
@@ -73,6 +75,7 @@ export default function InpaintTab({
   pendingSource,
   onConsumeSource,
   onSourceChange,
+  onBusyChange,
 }: InpaintTabProps) {
   const [source, setSource] = useState<InpaintSource | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -197,32 +200,60 @@ export default function InpaintTab({
     };
   }, [generating]);
 
-  const addExtra = (urls: string[]) =>
-    setExtraRefs((cur) =>
-      [...cur, ...urls.map((url) => ({ id: `x${Date.now().toString(36)}-${extraSeq.current++}`, url }))].slice(
-        0,
-        extraCap
-      )
-    );
+  const addExtra = useCallback(
+    (urls: string[]) =>
+      setExtraRefs((cur) =>
+        [...cur, ...urls.map((url) => ({ id: `x${Date.now().toString(36)}-${extraSeq.current++}`, url }))].slice(
+          0,
+          extraCap
+        )
+      ),
+    [extraCap]
+  );
   const removeExtra = (id: string) => setExtraRefs((cur) => cur.filter((r) => r.id !== id));
 
-  const addExtraFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files);
-    if (list.length === 0) return;
-    if (list.length > extraCap - extraRefs.length) {
-      pushToast("err", `Limit is ${extraCap} extra references (${maxRefs} total). Remove some first.`);
-      return;
-    }
-    if (list.some((f) => !isAccepted(f))) {
-      pushToast("err", "Only PNG, JPG or WebP files.");
-      return;
-    }
-    try {
-      addExtra(await Promise.all(list.map((f) => fileToDataUrl(f))));
-    } catch (e) {
-      pushToast("err", e instanceof Error ? e.message : "Could not read images.");
-    }
-  };
+  const addExtraFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      if (list.length === 0) return;
+      if (list.length > extraCap - extraRefs.length) {
+        pushToast("err", `Limit is ${extraCap} extra references (${maxRefs} total). Remove some first.`);
+        return;
+      }
+      if (list.some((f) => !isAccepted(f))) {
+        pushToast("err", "Only PNG, JPG or WebP files.");
+        return;
+      }
+      try {
+        addExtra(await Promise.all(list.map((f) => fileToDataUrl(f))));
+      } catch (e) {
+        pushToast("err", e instanceof Error ? e.message : "Could not read images.");
+      }
+    },
+    [addExtra, extraCap, extraRefs.length, maxRefs, pushToast]
+  );
+
+  /* Paste images from the clipboard into the extra refs (tab-scoped like
+     Studio): text-only paste passes through untouched, never preventDefault. */
+  useEffect(() => {
+    if (hidden || pickerOpen || refPickerOpen) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const files = e.clipboardData?.files;
+      if (!files || files.length === 0) return; // text-only paste: stay out entirely
+      const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
+      if (images.length === 0) return; // no image items: never preventDefault
+      void addExtraFiles(images);
+    };
+    document.addEventListener("paste", onPaste);
+    return () => document.removeEventListener("paste", onPaste);
+  }, [addExtraFiles, hidden, pickerOpen, refPickerOpen]);
+
+  // Busy flag for App (Clear gate): report run state, same ref pattern as sourceChange.
+  const busyChangeRef = useRef(onBusyChange);
+  busyChangeRef.current = onBusyChange;
+  useEffect(() => {
+    busyChangeRef.current?.(generating);
+  }, [generating]);
 
   const doInpaint = useCallback(async () => {
     if (lockRef.current) return;

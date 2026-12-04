@@ -117,6 +117,8 @@ interface RefItem {
 
 const MAX_PROMPT = 4000;
 const MAX_COUNT = 4;
+/** Cap on concurrent Studio batches: a 4th Generate shows an inline error. */
+const MAX_ACTIVE_RUNS = 3;
 
 /** In-flight generation slot. The placeholder and its result share one card:
  *  loading -> (denoise exit) -> revealing (staggered fade-in) -> merged. */
@@ -125,8 +127,22 @@ interface Slot {
   gen: Generation | null;
   revealing: boolean;
   epoch: number;
+  /** Owning batch: lets concurrent runs settle only their own slots. */
+  runId: string;
+  /** Run start (ms): caption elapsed ticks from here, never a global clock. */
+  startedAt: number;
+  /** True once this slot's own request settled (success or failure). */
+  done: boolean;
   /** Caption snapshotted at run start so mid-run picker changes never rewrite it. */
   label: string;
+}
+
+/** One concurrent Studio batch: its own controller, image count, start. */
+interface Run {
+  id: string;
+  controller: AbortController;
+  count: number;
+  startedAt: number;
 }
 
 function clampCount(n: number): number {
@@ -371,22 +387,46 @@ export default function App() {
   const [dragOver, setDragOver] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
-  /* ----- generation ----- */
-  const [generating, setGenerating] = useState(false);
-  const [progress, setProgress] = useState(0);
+  /* ----- generation: concurrent batches, no global lock ----- */
   const [countStr, setCountStr] = useState("1");
   const [error, setError] = useState("");
   const [slots, setSlots] = useState<Slot[]>([]);
   const epochRef = useRef(0);
-  /** Synchronous in-flight guard: React state hasn't flushed when a second
-   *  trigger (double-click, key repeat, duplicate keydown) lands. */
-  const genLock = useRef(false);
+  /** Preflight-only guard: React state hasn't flushed when a duplicate
+   *  trigger (double-click, key repeat, duplicate keydown) lands. Released
+   *  right after a batch registers, so a deliberate second batch is never
+   *  blocked — only an identical re-submit inside the window is dropped. */
+  const submitLock = useRef(false);
+  const lastSubmitAt = useRef(0);
+  /** Fingerprint of the last submit: time-only suppression eats legitimate
+   *  fast re-submits (a second batch lands ~100ms after the first in e2e and
+   *  under fast fingers), so a repeat counts as a duplicate only when the
+   *  payload is unchanged too. Ref ids (not data URLs) keep it cheap. */
+  const lastSubmitKey = useRef("");
+  /** Active batches by run id. A ref (not state): reads stay synchronous in
+   *  submit guards, unload warnings and the reload race. */
+  const runsRef = useRef<Map<string, Run>>(new Map());
+  /** Bumped on register/settle so runStats re-derives. */
+  const [runsVersion, setRunsVersion] = useState(0);
+  const runStats = useMemo(() => {
+    const list = [...runsRef.current.values()];
+    return {
+      count: list.length,
+      images: list.reduce((n, r) => n + r.count, 0),
+    };
+  }, [runsVersion]);
+  /** Ticks the per-slot elapsed captions while any batch runs. */
+  const [now, setNow] = useState(() => Date.now());
+  /** Set by Cancel all: remaining cancelled runs to absorb before the single
+   *  summary toast (per-run cancelled toasts stay suppressed meanwhile). */
+  const cancelSummary = useRef(0);
+  /** A library reload that landed mid-run defers until the last run ends. */
+  const reloadPending = useRef(false);
+  /** Inpaint run state (via InpaintTab onBusyChange): gates Clear with Studio. */
+  const [inpaintBusy, setInpaintBusy] = useState(false);
+  const runBusy = runStats.count > 0 || inpaintBusy;
   /** Monotonic slot-key suffix so two batches never share a React key. */
   const slotSeq = useRef(0);
-  const [genElapsed, setGenElapsed] = useState(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const progressTimer = useRef<number | null>(null);
-  const progressDone = useRef(0);
 
   /* ----- library ----- */
   const [generations, setGenerations] = useState<Generation[]>([]);
@@ -670,6 +710,13 @@ export default function App() {
     async (opts?: { silent?: boolean }): Promise<number> => {
       try {
         const raw = await listRawRecords();
+        // A batch is mid-flight: its saves land via slot merge, and a reload
+        // now would drop pending ids from `visible`. Defer instead — the
+        // last run to settle triggers one silent reload when pending.
+        if (runsRef.current.size > 0) {
+          reloadPending.current = true;
+          return -1;
+        }
         const out: Generation[] = [];
         const bad: string[] = [];
         for (const r of raw) {
@@ -696,6 +743,11 @@ export default function App() {
             // Undecryptable (key missing or corrupt): counted, never silent.
             if (typeof r?.id === "string") bad.push(r.id);
           }
+        }
+        // Decrypt took a while: a batch may have started meanwhile.
+        if (runsRef.current.size > 0) {
+          reloadPending.current = true;
+          return -1;
         }
         setGenerations(out);
         setUnreadableIds(bad);
@@ -890,244 +942,295 @@ export default function App() {
     }
   };
 
-  /* ----- generate ----- */
+  /* ----- generate: concurrent batches, controls stay idle ----- */
   const doGenerate = useCallback(async () => {
-    if (genLock.current) return;
-    genLock.current = true;
+    // Duplicate-trigger suppression only (double-click, key repeat): a repeat
+    // is a duplicate only when the payload is unchanged — a deliberate second
+    // batch (new prompt, model, refs…) always goes through, however fast.
+    const submitKey = JSON.stringify([
+      prompt.trim(),
+      modelId,
+      aspect,
+      resolution,
+      quality,
+      seedStr.trim(),
+      countStr,
+      refs.map((r) => r.id).join(","),
+    ]);
+    if (
+      submitLock.current ||
+      (Date.now() - lastSubmitAt.current < 400 && submitKey === lastSubmitKey.current)
+    ) {
+      return;
+    }
+    submitLock.current = true;
+    lastSubmitAt.current = Date.now();
+    lastSubmitKey.current = submitKey;
+    // Preflight runs inline (error box); the background run never setErrors.
+    const failPreflight = (msg: string) => {
+      setError(msg);
+      submitLock.current = false;
+    };
+    if (clearing) {
+      submitLock.current = false;
+      return;
+    }
+    const key = await resolveKey();
+    if (!key) {
+      failPreflight("Add your OpenRouter API key first (key button in the header).");
+      return;
+    }
+    if (!prompt.trim()) {
+      failPreflight("Describe the image first.");
+      return;
+    }
+    // Degraded crypto: block BEFORE any POST — paid pixels that can't be
+    // saved must never be requested.
+    if (cryptoMode() !== "AES-GCM-256") {
+      failPreflight("Encryption unavailable — generation is disabled. No request was sent.");
+      return;
+    }
+    let seed: number | undefined;
+    const genCaps = MODELS[modelId];
+    if (genCaps.seed && seedStr.trim() !== "") {
+      const n = Number(seedStr.trim());
+      if (!Number.isInteger(n) || n < 0) {
+        failPreflight("Seed must be a whole number (0 or above).");
+        return;
+      }
+      seed = n;
+    }
+    // Snapshot everything the run needs: later picker edits must never leak
+    // into a batch already in flight.
+    const promptSnap = prompt.trim();
+    const aspectSnap = aspect;
+    const resolutionSnap = resolution;
+    const qualitySnap = quality;
+    const refsSnap = refs.map((r) => r.url);
+    const params = {
+      prompt: promptSnap,
+      aspect_ratio: aspectSnap,
+      resolution: resolutionSnap,
+      refs: refsSnap,
+      seed,
+      quality: qualitySnap === "" ? undefined : qualitySnap,
+      model: genCaps.requestId,
+    };
+    // Preflight: validate the exact body before any slot or POST so an
+    // invalid request surfaces as an error and never hits the network.
     try {
-      if (generating || clearing) return;
-      const key = await resolveKey();
-      if (!key) {
-        setError("Add your OpenRouter API key first (key button in the header).");
-        return;
-      }
-      if (!prompt.trim()) {
-        setError("Describe the image first.");
-        return;
-      }
-      // Degraded crypto: block BEFORE any POST — paid pixels that can't be
-      // saved must never be requested.
-      if (cryptoMode() !== "AES-GCM-256") {
-        setError("Encryption unavailable — generation is disabled. No request was sent.");
-        return;
-      }
-      let seed: number | undefined;
-      const genCaps = MODELS[modelId];
-      if (genCaps.seed && seedStr.trim() !== "") {
-        const n = Number(seedStr.trim());
-        if (!Number.isInteger(n) || n < 0) {
-          setError("Seed must be a whole number (0 or above).");
+      buildImageBody(genCaps, params);
+    } catch (e) {
+      failPreflight(e instanceof Error ? e.message : "Generation failed.");
+      return;
+    }
+    if (runsRef.current.size >= MAX_ACTIVE_RUNS) {
+      failPreflight(
+        `Already running ${MAX_ACTIVE_RUNS} batches — wait for one to finish.`
+      );
+      return;
+    }
+    setError("");
+    const count = clampCount(Number.parseInt(countStr, 10) || 1);
+    // One slot per requested image. The placeholder and its result share one
+    // card: saved images attach to a slot and merge in only after the reveal.
+    // Slots append so a batch started during a previous reveal never drops
+    // the earlier pending merges. epoch only moves in clearAll.
+    const epoch = epochRef.current;
+    const runId = uid();
+    const startedAt = Date.now();
+    const run: Run = { id: runId, controller: new AbortController(), count, startedAt };
+    runsRef.current.set(runId, run);
+    setRunsVersion((v) => v + 1);
+    setNow(startedAt);
+    const batch: Slot[] = Array.from({ length: count }, () => {
+      slotSeq.current += 1;
+      return {
+        key: Date.now() * 1000 + slotSeq.current,
+        gen: null,
+        revealing: false,
+        epoch,
+        runId,
+        startedAt,
+        done: false,
+        label: [aspectSnap, supportsResolution(genCaps) ? resolutionSnap : "", qualitySnap, genCaps.short]
+          .filter((s) => s !== "")
+          .join(" · "),
+      };
+    });
+    setSlots((prev) => [...prev, ...batch]);
+    // Preflight is over and the batch is registered: release immediately,
+    // BEFORE awaiting the run, so the next deliberate batch can start.
+    submitLock.current = false;
+    const ctrl = run.controller;
+    try {
+      // Fan out N parallel n=1 requests sharing this run's AbortController,
+      // so one failure (or cancel) never kills the other slots — or other
+      // runs. Single attempt each. Each result persists as soon as its own
+      // request resolves.
+      const saved: Generation[] = [];
+      let generated = 0;
+      let reqFailed = 0;
+      let saveFailed = 0;
+      let firstError = "";
+      let succeeded = false;
+      const noteError = (e: unknown) => {
+        if (firstError) return;
+        firstError =
+          e instanceof DOMException && e.name === "AbortError"
+            ? ""
+            : e instanceof Error
+              ? e.message
+              : "Generation failed.";
+      };
+      const runOne = async (slotKey: number): Promise<void> => {
+        let res: Awaited<ReturnType<typeof generateImage>>;
+        try {
+          res = await generateImage(key, params, ctrl.signal);
+        } catch (e) {
+          if (e instanceof DOMException && e.name === "AbortError") return;
+          reqFailed += 1;
+          noteError(e);
           return;
         }
-        seed = n;
-      }
-      const params = {
-        prompt: prompt.trim(),
-        aspect_ratio: aspect,
-        resolution,
-        refs: refs.map((r) => r.url),
-        seed,
-        quality: quality === "" ? undefined : quality,
-        model: genCaps.requestId,
+        generated += 1;
+        try {
+          const fullUrl = b64ToDataUrl(res.b64, res.mediaType);
+          let thumb = fullUrl;
+          try {
+            thumb = await makeThumb(fullUrl);
+          } catch {
+            thumb = fullUrl;
+          }
+          const [imageEnc, thumbEnc, refsEnc] = await Promise.all([
+            encryptText(fullUrl),
+            encryptText(thumb),
+            Promise.all(refsSnap.map((url) => encryptText(url))),
+          ]);
+          const gen: Generation = {
+            id: uid(),
+            createdAt: Date.now(),
+            prompt: promptSnap,
+            aspectRatio: aspectSnap,
+            resolution: supportsResolution(genCaps) ? resolutionSnap : undefined,
+            quality: qualitySnap === "" ? undefined : qualitySnap,
+            cost: res.cost,
+            mediaType: res.mediaType,
+            refCount: refsSnap.length,
+            seed,
+            imageUrl: fullUrl,
+            thumbUrl: thumb,
+            refUrls: refsSnap,
+            model: genCaps.requestId,
+          };
+          await saveRecord({
+            id: gen.id,
+            createdAt: gen.createdAt,
+            prompt: gen.prompt,
+            aspectRatio: gen.aspectRatio,
+            resolution: gen.resolution,
+            quality: gen.quality,
+            cost: gen.cost,
+            mediaType: gen.mediaType,
+            refCount: gen.refCount,
+            seed: gen.seed,
+            imageEnc,
+            thumbEnc,
+            refsEnc,
+            model: gen.model,
+          });
+          // Hold the result on its slot: it merges into the library only after
+          // the placeholder's exit + reveal sequence finishes in the same card.
+          // Matched by slot key (not first-empty) so parallel saves never
+          // swap results between cards. gen and done attach in ONE update —
+          // done without gen would drop the card before the reveal.
+          setSlots((prev) => {
+            if (!prev.some((s) => s.key === slotKey)) return prev;
+            return prev.map((s) => (s.key === slotKey ? { ...s, gen, done: true } : s));
+          });
+          saved.push(gen);
+        } catch (e) {
+          saveFailed += 1;
+          if (!firstError) {
+            firstError = e instanceof Error ? e.message : "Could not save image.";
+          }
+        }
       };
-      // Preflight: validate the exact body before any slot or POST so an
-      // invalid request surfaces as an error and never hits the network.
-      try {
-        buildImageBody(genCaps, params);
-      } catch (e) {
-        setError(e instanceof Error ? e.message : "Generation failed.");
-        return;
-      }
-      setError("");
-      const count = clampCount(Number.parseInt(countStr, 10) || 1);
-      setGenerating(true);
-      // One slot per requested image. The placeholder and its result share one
-      // card: saved images attach to a slot and merge in only after the reveal.
-      // Slots append so a batch started during a previous reveal never drops
-      // the earlier pending merges. epoch only moves in clearAll.
-      const epoch = epochRef.current;
-      const batch = Array.from({ length: count }, () => {
-        slotSeq.current += 1;
-        return {
-          key: Date.now() * 1000 + slotSeq.current,
-          gen: null as Generation | null,
-          revealing: false,
-          epoch,
-          label: [aspect, supportsResolution(genCaps) ? resolution : "", quality]
-            .filter((s) => s !== "")
-            .join(" · "),
-        };
-      });
-      setSlots((prev) => [...prev, ...batch]);
-      setProgress(6);
-      progressDone.current = 0;
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
-      if (progressTimer.current) window.clearInterval(progressTimer.current);
-      progressTimer.current = window.setInterval(() => {
-        setProgress((p) => {
-          if (p >= 92) {
-            // Hold at ~92% while the API is still working; completions push the floor up.
-            const floor = 6 + (progressDone.current / count) * 86;
-            return Math.max(p, Math.min(floor, 92));
-          }
-          const floor = 6 + (progressDone.current / count) * 86;
-          return Math.min(92, Math.max(p + Math.max(1, (92 - p) / 14), floor));
-        });
-      }, 350);
-      try {
-        // Fan out N parallel n=1 requests sharing one AbortController, so one
-        // failure (or cancel) never kills the other slots. Single attempt each.
-        // Each result persists as soon as its own request resolves.
-        const bump = () => {
-          progressDone.current += 1;
-          const done = progressDone.current;
-          setProgress((p) => Math.max(p, 6 + (done / count) * 86));
-        };
-        const saved: Generation[] = [];
-        let generated = 0;
-        let reqFailed = 0;
-        let saveFailed = 0;
-        let firstError = "";
-        const noteError = (e: unknown) => {
-          if (firstError) return;
-          firstError =
-            e instanceof DOMException && e.name === "AbortError"
-              ? ""
-              : e instanceof Error
-                ? e.message
-                : "Generation failed.";
-        };
-        const runOne = async (slotKey: number): Promise<void> => {
-          let res: Awaited<ReturnType<typeof generateImage>>;
-          try {
-            res = await generateImage(key, params, ctrl.signal).then(
-              (v) => {
-                bump();
-                return v;
-              },
-              (e) => {
-                bump();
-                throw e;
-              }
-            );
-          } catch (e) {
-            if (e instanceof DOMException && e.name === "AbortError") return;
-            reqFailed += 1;
-            noteError(e);
-            return;
-          }
-          generated += 1;
-          try {
-            const fullUrl = b64ToDataUrl(res.b64, res.mediaType);
-            let thumb = fullUrl;
-            try {
-              thumb = await makeThumb(fullUrl);
-            } catch {
-              thumb = fullUrl;
-            }
-            const [imageEnc, thumbEnc, refsEnc] = await Promise.all([
-              encryptText(fullUrl),
-              encryptText(thumb),
-              Promise.all(refs.map((r) => encryptText(r.url))),
-            ]);
-            const gen: Generation = {
-              id: uid(),
-              createdAt: Date.now(),
-              prompt: prompt.trim(),
-              aspectRatio: aspect,
-              resolution: supportsResolution(genCaps) ? resolution : undefined,
-              quality: quality === "" ? undefined : quality,
-              cost: res.cost,
-              mediaType: res.mediaType,
-              refCount: refs.length,
-              seed,
-              imageUrl: fullUrl,
-              thumbUrl: thumb,
-              refUrls: refs.map((r) => r.url),
-              model: genCaps.requestId,
-            };
-            await saveRecord({
-              id: gen.id,
-              createdAt: gen.createdAt,
-              prompt: gen.prompt,
-              aspectRatio: gen.aspectRatio,
-              resolution: gen.resolution,
-              quality: gen.quality,
-              cost: gen.cost,
-              mediaType: gen.mediaType,
-              refCount: gen.refCount,
-              seed: gen.seed,
-              imageEnc,
-              thumbEnc,
-              refsEnc,
-              model: gen.model,
-            });
-            // Hold the result on its slot: it merges into the library only after
-            // the placeholder's exit + reveal sequence finishes in the same card.
-            // Matched by slot key (not first-empty) so parallel saves never
-            // swap results between cards.
-            setSlots((prev) => {
-              if (!prev.some((s) => s.key === slotKey)) return prev;
-              return prev.map((s) => (s.key === slotKey ? { ...s, gen } : s));
-            });
-            saved.push(gen);
-          } catch (e) {
-            saveFailed += 1;
-            if (!firstError) {
-              firstError = e instanceof Error ? e.message : "Could not save image.";
-            }
-          }
-        };
-        await Promise.all(batch.map((s) => runOne(s.key)));
-        const aborted = ctrl.signal.aborted;
-        setProgress(96);
-        // NOTE: no setGenerations here — each saved image merges into the
-        // library from its own slot after the reveal sequence (see slotCleaned).
-        if (aborted) {
-          setError(
+      await Promise.all(batch.map((s) => runOne(s.key)));
+      const aborted = ctrl.signal.aborted;
+      // NOTE: no setGenerations here — each saved image merges into the
+      // library only after its own reveal sequence (see slotCleaned).
+      // NOTE: no setError here — background outcomes toast; the inline box
+      // is preflight-only.
+      if (aborted) {
+        // Cancel-all path absorbs per-run notes into one summary (see
+        // finally). A lone abort outside Cancel all still says so.
+        if (cancelSummary.current === 0) {
+          pushToast(
+            "info",
             saved.length > 0 ? `Cancelled — saved ${saved.length} of ${count}.` : "Cancelled."
           );
-        } else if (saved.length === 0) {
-          setError(
-            generated > 0
-              ? `Generated ${generated} of ${count}, saved 0. ${firstError || "Generation failed."}`
-              : firstError || "Generation failed."
-          );
-        } else if (saved.length < count) {
-          pushToast(
-            "err",
-            `Generated ${generated} of ${count} · saved ${saved.length} · failed ${count - saved.length} (${reqFailed} request, ${saveFailed} save): ${firstError || "unknown error"}`
-          );
-        } else {
-          setProgress(100);
-          const total = saved.reduce((s, g) => s + g.cost, 0);
-          pushToast("ok", `Image ready — ${fmtCost(total)} this call.`);
-          if (window.matchMedia("(max-width: 900px)").matches) setDrawerOpen(false);
         }
-      } catch (e) {
-        if (e instanceof DOMException && e.name === "AbortError") {
-          setError("Cancelled.");
-        } else {
-          setError(e instanceof Error ? e.message : "Generation failed.");
-        }
-      } finally {
-        if (progressTimer.current) window.clearInterval(progressTimer.current);
-        progressTimer.current = null;
-        abortRef.current = null;
-        setGenerating(false);
-        window.setTimeout(() => setProgress(0), 900);
+      } else if (saved.length === 0) {
+        pushToast(
+          "err",
+          generated > 0
+            ? `Generated ${generated} of ${count}, saved 0. ${firstError || "Generation failed."}`
+            : firstError || "Generation failed."
+        );
+      } else if (saved.length < count) {
+        pushToast(
+          "err",
+          `Generated ${generated} of ${count} · saved ${saved.length} · failed ${count - saved.length} (${reqFailed} request, ${saveFailed} save): ${firstError || "unknown error"}`
+        );
+      } else {
+        const total = saved.reduce((s, g) => s + g.cost, 0);
+        pushToast("ok", `Image ready — ${fmtCost(total)} this call.`);
+        succeeded = true;
       }
-    } finally {
-      genLock.current = false;
+      // Settle: mark this run's remaining slots done (their loaders exit),
+      // drop the run, and — only when nothing runs anymore — fire deferred
+      // work exactly once (pending reload, cancel summary, drawer close).
+      setSlots((prev) => prev.map((s) => (s.runId === runId ? { ...s, done: true } : s)));
+      runsRef.current.delete(runId);
+      setRunsVersion((v) => v + 1);
+      if (aborted && cancelSummary.current > 0) {
+        cancelSummary.current -= 1;
+        // The last cancelled run to settle reports for the whole Cancel all.
+        if (cancelSummary.current === 0) {
+          pushToast("info", "Cancelled all running batches.");
+        }
+      }
+      if (runsRef.current.size === 0) {
+        if (reloadPending.current) {
+          reloadPending.current = false;
+          void reloadLibrary({ silent: true });
+        }
+        if (
+          succeeded &&
+          window.matchMedia("(max-width: 900px)").matches &&
+          document.body.dataset.tab === "studio" &&
+          !submitLock.current
+        ) {
+          setDrawerOpen(false);
+        }
+      }
+    } catch (e) {
+      // Unreachable in practice (runOne swallows per-slot errors), but a
+      // batch must never strand its slots or its run entry.
+      setSlots((prev) => prev.map((s) => (s.runId === runId ? { ...s, done: true } : s)));
+      runsRef.current.delete(runId);
+      setRunsVersion((v) => v + 1);
+      pushToast("err", e instanceof Error ? e.message : "Generation failed.");
     }
-  }, [generating, clearing, resolveKey, prompt, aspect, resolution, quality, refs, seedStr, countStr, pushToast, modelId]);
+  }, [clearing, resolveKey, prompt, aspect, resolution, quality, refs, seedStr, countStr, pushToast, modelId, reloadLibrary]);
 
   const generateRef = useRef(doGenerate);
   generateRef.current = doGenerate;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        if (e.repeat) return;
         // Paid action: only from inside the composer, matching the hint text.
         const t = e.target as HTMLElement | null;
         if (!t || typeof t.closest !== "function" || !t.closest(".composer")) return;
@@ -1153,32 +1256,34 @@ export default function App() {
 
   /* ----- clear-all double confirm: Dialog keyed per step follows focus ----- */
 
-  const cancelGen = () => abortRef.current?.abort();
+  /* ----- cancel all: abort every batch; one summary when the last settles ----- */
+  const cancelAllRuns = useCallback(() => {
+    const n = runsRef.current.size;
+    if (n === 0) return;
+    cancelSummary.current = n;
+    for (const run of runsRef.current.values()) run.controller.abort();
+  }, []);
 
   /* ----- warn on tab close/reload while paid results may still be unsaved ----- */
   useEffect(() => {
-    if (!generating) return;
     const onBefore = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
+      if (runsRef.current.size > 0) e.preventDefault();
     };
     window.addEventListener("beforeunload", onBefore);
     return () => window.removeEventListener("beforeunload", onBefore);
-  }, [generating]);
+  }, []);
 
-  /* ----- generation elapsed clock for the denoise placeholder caption ----- */
+  /* ----- elapsed ticker for the per-slot denoise captions ----- */
   useEffect(() => {
-    if (!generating) {
-      setGenElapsed(0);
-      return;
-    }
-    setGenElapsed(0);
-    const t0 = Date.now();
-    const id = window.setInterval(
-      () => setGenElapsed(Math.floor((Date.now() - t0) / 1000)),
-      500
-    );
+    if (runStats.count === 0) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
-  }, [generating]);
+  }, [runStats.count]);
+
+  /* Elapsed seconds for one slot's caption, from its own run start. */
+  const slotElapsed = (startedAt: number) =>
+    Math.max(0, Math.floor((now - startedAt) / 1000));
 
   /* ----- slot lifecycle: loader exit -> staggered reveal -> merge ----- */
   const slotCleaned = (key: number) => {
@@ -1259,6 +1364,12 @@ export default function App() {
     // Unreadable-only libraries can still be wiped (clearRecords drops the
     // whole store); generations.length alone would disable that.
     if ((generations.length === 0 && unreadableIds.length === 0) || clearing) return;
+    // Never wipe under a paid run: in-flight slots merge into the library on
+    // reveal, and clearing would orphan paid results (epoch-guarded drops).
+    if (runBusy) {
+      pushToast("info", "Still generating — wait for the running batch(es) to finish.");
+      return;
+    }
     setClearing(true);
     setGenerations([]);
     setLightbox(null);
@@ -1580,12 +1691,12 @@ export default function App() {
           cols={slotDims.cols}
           rows={slotDims.rows}
           aspect="1 / 1"
-          done={!generating}
+          done={s.done}
           onClean={() => slotCleaned(s.key)}
         />
         <div className="body">
-          <div className={generating ? "gen-caption" : "gen-caption fading"}>
-            <span className="gen-status">Generating · {genElapsed}s</span>
+          <div className={s.done ? "gen-caption fading" : "gen-caption"}>
+            <span className="gen-status">Generating · {slotElapsed(s.startedAt)}s</span>
             <span className="gen-meta">{s.label}</span>
           </div>
         </div>
@@ -2121,49 +2232,31 @@ export default function App() {
             <button
               type="button"
               className="gen-btn"
-              disabled={generating || clearing || degraded !== ""}
+              disabled={clearing || degraded !== ""}
               title={degraded !== "" ? "Disabled: encryption unavailable" : undefined}
               onClick={() => void doGenerate()}
             >
-              {generating ? (
-                <>
-                  <span className="spinner" aria-hidden="true" /> Working… {Math.round(progress)}%
-                </>
-              ) : (
-                <>
-                  <SparkIcon size={18} /> Generate · {fmtCost(estTotal)}
-                </>
-              )}
+              <SparkIcon size={18} /> Generate · {fmtCost(estTotal)}
             </button>
-            {generating && (
-              <>
-                <div
-                  className="progress"
-                  role="progressbar"
-                  aria-label="Generation progress"
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                  aria-valuenow={Math.round(progress)}
+            {runStats.count > 0 && (
+              <div className="run-status" role="status">
+                <span>
+                  {runStats.count} batch{runStats.count === 1 ? "" : "es"} · {runStats.images}{" "}
+                  image{runStats.images === 1 ? "" : "s"} running
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-small btn-ghost"
+                  onClick={cancelAllRuns}
                 >
-                  <i style={{ width: `${progress}%` }} />
-                </div>
-                <div style={{ marginTop: 8, display: "flex", justifyContent: "center" }}>
-                  <button type="button" className="btn btn-small btn-ghost" onClick={cancelGen}>
-                    <CloseIcon size={13} /> Cancel
-                  </button>
-                </div>
-              </>
+                  <CloseIcon size={13} /> Cancel all
+                </button>
+              </div>
             )}
             {error && (
               <div className="error-box" role="alert" id="gen-error">
                 {error}
               </div>
-            )}
-            {/* single polite announcement for generation start (loaders are decorative) */}
-            {generating && (
-              <span className="visually-hidden" role="status">
-                Generating {countNum} image{countNum === 1 ? "" : "s"}…
-              </span>
             )}
             <span className="kbd-hint">
               <kbd>Ctrl</kbd> + <kbd>Enter</kbd> from the prompt
@@ -2277,18 +2370,19 @@ export default function App() {
                       <UploadIcon size={15} /> Restore from backup
                     </button>
                     <span className="sep" aria-hidden="true" />
-                    <button
-                      type="button"
-                      className="danger"
-                      disabled={(generations.length === 0 && unreadableIds.length === 0) || clearing}
-                      onClick={() => {
-                        setLibMenuOpen(false);
-                        setClearText("");
-                        setClearStep(1);
-                      }}
-                    >
-                      <DeleteIcon size={15} /> Clear library
-                    </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={(generations.length === 0 && unreadableIds.length === 0) || clearing || runBusy}
+                        title={runBusy ? "Wait for running batches to finish" : undefined}
+                        onClick={() => {
+                          setLibMenuOpen(false);
+                          setClearText("");
+                          setClearStep(1);
+                        }}
+                      >
+                        <DeleteIcon size={15} /> Clear library
+                      </button>
                   </div>
                 )}
               </div>
@@ -2355,11 +2449,11 @@ export default function App() {
                       cols={slotDims.cols}
                       rows={slotDims.rows}
                       aspect="1 / 1"
-                      done={!generating}
+                      done={slots[0].done}
                       onClean={() => slotCleaned(slots[0].key)}
                     />
-                    <div className={generating ? "gen-caption" : "gen-caption fading"}>
-                      <span className="gen-status">Generating · {genElapsed}s</span>
+                    <div className={slots[0].done ? "gen-caption fading" : "gen-caption"}>
+                      <span className="gen-status">Generating · {slotElapsed(slots[0].startedAt)}s</span>
                       <span className="gen-meta">{slots[0].label}</span>
                     </div>
                   </>
@@ -2446,6 +2540,7 @@ export default function App() {
           pendingSource={inpaintSource}
           onConsumeSource={() => setInpaintSource(null)}
           onSourceChange={onInpaintSourceChange}
+          onBusyChange={setInpaintBusy}
         />
       )}
 
@@ -2890,6 +2985,12 @@ export default function App() {
                   onChange={(e) => setClearText(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && clearText.trim() === "DELETE") {
+                      // A run started after the dialog opened must not be
+                      // bypassed: keep the dialog and say so.
+                      if (runBusy) {
+                        pushToast("info", "Still generating — wait for the running batch(es) to finish.");
+                        return;
+                      }
                       setClearStep(0);
                       setClearText("");
                       void clearAll();
@@ -2909,6 +3010,10 @@ export default function App() {
                     className="btn btn-small btn-danger"
                     disabled={clearText.trim() !== "DELETE"}
                     onClick={() => {
+                      if (runBusy) {
+                        pushToast("info", "Still generating — wait for the running batch(es) to finish.");
+                        return;
+                      }
                       setClearStep(0);
                       setClearText("");
                       void clearAll();

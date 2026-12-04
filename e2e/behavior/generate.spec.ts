@@ -56,12 +56,107 @@ test("cancel mid-flight aborts the request", async ({ app }) => {
   const m = marker("cancel");
   await fillKey(app, "sk-or-test-ok");
   await generate(app, `cancel me ${m} [[mock:delay,ms=15000]]`);
-  await expect(app.getByText(/Working…/)).toBeVisible({ timeout: 8000 });
-  await app.getByRole("button", { name: "Cancel" }).click();
-  await expect(app.locator("#gen-error")).toContainText("Cancelled");
+  await expect(app.locator(".run-status")).toContainText(/1 batch.*running/, { timeout: 8000 });
+  await app.getByRole("button", { name: "Cancel all" }).click();
+  await expect(app.locator(".toasts").getByText(/Cancelled/)).toBeVisible({ timeout: 10000 });
   await expect
     .poll(async () => (await loggedWithPrompt(m)).filter((r) => r.aborted).length, { timeout: 8000 })
     .toBe(1);
+});
+
+test("parallel batches overlap: second starts while first pending", async ({ app }) => {
+  const ma = marker("parA");
+  const mb = marker("parB");
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`first batch ${ma} [[mock:delay,ms=8000]]`);
+  await app.getByRole("button", { name: /Generate ·/ }).click();
+  await expect(app.locator(".run-status")).toContainText(/1 batch.*running/);
+  // Generate stays enabled mid-run; change the prompt + model, start batch two.
+  // B outlives A (12s vs 8s) so the "2 batches" overlap window spans A's whole
+  // run instead of flashing by before the poll notices it.
+  await expect(app.getByRole("button", { name: /Generate ·/ })).toBeEnabled();
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`second batch ${mb} [[mock:delay,ms=12000]]`);
+  await app.getByLabel("Model", { exact: true }).selectOption("qwen");
+  await app.getByRole("button", { name: /Generate ·/ }).click();
+  await expect(app.locator(".run-status")).toContainText(/2 batches.*running/, { timeout: 8000 });
+  await expect(app.getByRole("button", { name: /Generate ·/ })).toBeEnabled();
+  // Both requests were dispatched while A was pending; their log entries land
+  // when each delay elapses.
+  await expect.poll(async () => (await loggedWithPrompt(ma)).length, { timeout: 20000 }).toBe(1);
+  await expect.poll(async () => (await loggedWithPrompt(mb)).length, { timeout: 20000 }).toBe(1);
+  // Both cards land with their own prompt/model; both records persist.
+  await expect(app.locator("#gallery .card")).toHaveCount(2, { timeout: 25000 });
+  await expect(app.locator("#gallery").getByText(`first batch ${ma}`).first()).toBeVisible();
+  await expect(app.locator("#gallery").getByText(`second batch ${mb}`).first()).toBeVisible();
+  const ra = await loggedWithPrompt(ma);
+  const rb = await loggedWithPrompt(mb);
+  expect((ra[0].body as Record<string, unknown>).model).toBe("bytedance-seed/seedream-5-0-pro");
+  expect((rb[0].body as Record<string, unknown>).model).toBe("qwen/qwen-image-3-pro");
+});
+
+test("double submit starts exactly one batch", async ({ app }) => {
+  const m = marker("dbl");
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`double ${m}`);
+  await app.getByRole("button", { name: /Generate ·/ }).dblclick();
+  await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 15000 });
+  await expect(app.locator("#gallery .card")).toHaveCount(1, { timeout: 15000 });
+  expect(await loggedWithPrompt(m)).toHaveLength(1);
+});
+
+test("cancel all aborts both batches with one summary", async ({ app }) => {
+  const ma = marker("cxA");
+  const mb = marker("cxB");
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`cancel one ${ma} [[mock:delay,ms=15000]]`);
+  await app.getByRole("button", { name: /Generate ·/ }).click();
+  await expect(app.locator(".run-status")).toContainText(/1 batch.*running/);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`cancel two ${mb} [[mock:delay,ms=15000]]`);
+  await app.getByRole("button", { name: /Generate ·/ }).click();
+  await expect(app.locator(".run-status")).toContainText(/2 batches.*running/);
+  await app.getByRole("button", { name: "Cancel all" }).click();
+  await expect(app.locator(".toasts").getByText(/Cancelled all/)).toBeVisible({ timeout: 10000 });
+  await expect
+    .poll(
+      async () =>
+        (await loggedWithPrompt(ma)).filter((r) => r.aborted).length +
+        (await loggedWithPrompt(mb)).filter((r) => r.aborted).length,
+      { timeout: 10000 }
+    )
+    .toBe(2);
+  // No cards from either batch, exactly one cancellation toast.
+  await expect(app.locator("#gallery .card")).toHaveCount(0);
+  await expect(app.locator(".pending-card")).toHaveCount(0, { timeout: 10000 });
+  await expect(app.locator(".toasts").getByText(/Cancelled/)).toHaveCount(1);
+});
+
+test("clear is gated while a batch runs", async ({ app }) => {
+  await seedLibrary(app, { records: [{ prompt: "Clear gate anchor" }] });
+  const m = marker("clearblock");
+  await app.reload();
+  await fillKey(app, "sk-or-test-ok");
+  await ensureComposerOpen(app);
+  await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`blocked clear ${m} [[mock:delay,ms=8000]]`);
+  await app.getByRole("button", { name: /Generate ·/ }).click();
+  await expect(app.locator(".run-status")).toContainText(/running/);
+  // Mobile renders the composer as a covering sheet: close it first, or the
+  // gallery's Library button stays behind the backdrop until the run ends
+  // (which would only ever observe the post-run enabled state).
+  await app.keyboard.press("Escape");
+  await app.getByRole("button", { name: "Library", exact: true }).click();
+  await expect(app.getByRole("button", { name: "Clear library" })).toBeDisabled();
+  await app.keyboard.press("Escape");
+  await ensureComposerOpen(app);
+  await app.getByRole("button", { name: "Cancel all" }).click();
+  await expect(app.locator(".toasts").getByText(/Cancelled/)).toBeVisible({ timeout: 10000 });
+  await expect(app.locator(".run-status")).toBeHidden({ timeout: 10000 });
+  // The sheet from ensureComposerOpen still covers the gallery on mobile.
+  await app.keyboard.press("Escape");
+  await app.getByRole("button", { name: "Library", exact: true }).click();
+  await expect(app.getByRole("button", { name: "Clear library" })).toBeEnabled();
 });
 
 for (const [key, text] of [
@@ -73,7 +168,7 @@ for (const [key, text] of [
   test(`error surfaces: ${key}`, async ({ app }) => {
     await fillKey(app, key);
     await generate(app, `err case ${marker(key)}`);
-    await expect(app.locator("#gen-error")).toContainText(text, { timeout: 10000 });
+    await expect(app.locator(".toasts")).toContainText(text, { timeout: 10000 });
   });
 }
 
@@ -85,7 +180,7 @@ for (const [directive, text] of [
   test(`malformed provider body: ${directive}`, async ({ app }) => {
     await fillKey(app, "sk-or-test-ok");
     await generate(app, `malformed ${marker(directive)} [[mock:${directive}]]`);
-    await expect(app.locator("#gen-error")).toContainText(text, { timeout: 10000 });
+    await expect(app.locator(".toasts")).toContainText(text, { timeout: 10000 });
   });
 }
 

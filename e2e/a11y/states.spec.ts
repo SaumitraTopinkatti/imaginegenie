@@ -89,9 +89,9 @@ test("generating", async ({ app }) => {
   await fillKey(app, "sk-or-test-ok");
   await app.getByRole("textbox", { name: "Prompt", exact: true }).fill("mid-flight loader [[mock:delay,ms=15000]]");
   await app.getByRole("button", { name: /Generate/ }).click();
-  await expect(app.getByText(/Working…/)).toBeVisible({ timeout: 8000 });
+  await expect(app.locator(".run-status")).toContainText(/1 batch.*running/, { timeout: 8000 });
   await scanState(app, "generating");
-  await app.getByRole("button", { name: "Cancel" }).click();
+  await app.getByRole("button", { name: "Cancel all" }).click();
 });
 
 test("gallery-populated", async ({ app }) => {
