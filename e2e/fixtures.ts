@@ -123,6 +123,15 @@ export async function seedLibrary(page: Page, opts: SeedOpts) {
   return ids as { recordIds: string[]; referenceIds: string[] };
 }
 
+/**
+ * Pick a custom SelectMenu option: click the combobox trigger, then the
+ * option row. Focus stays on the trigger for the whole interaction.
+ */
+export async function chooseOption(app: Page, label: string, optionLabel: string) {
+  await app.getByRole("combobox", { name: label }).click();
+  await app.getByRole("option", { name: optionLabel }).click();
+}
+
 /** Close the mobile Inpaint sheet if open (backdrop would cover the menu). */
 export async function closeInpaintControls(page: Page) {
   const dlg = page.getByRole("dialog", { name: "Inpaint controls" });

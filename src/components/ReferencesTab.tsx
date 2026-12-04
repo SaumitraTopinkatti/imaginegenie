@@ -12,6 +12,7 @@ import {
 } from "../lib/secureStore";
 import { copyImageDataUrl, downloadDataUrl, fileToDataUrl, isAccepted, makeThumb } from "../lib/images";
 import Dialog from "./Dialog";
+import SelectMenu from "./SelectMenu";
 import {
   CloseIcon,
   CopyIcon,
@@ -403,34 +404,26 @@ export default function ReferencesTab({
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
-          <select
+          <SelectMenu
+            label="Filter by group"
+            className="select-menu"
+            style={{ width: "auto" }}
             value={groupFilter}
-            onChange={(e) => setGroupFilter(e.target.value)}
+            options={[
+              { value: "all", label: "All groups" },
+              { value: NO_GROUP, label: "Ungrouped" },
+              ...groups.map((g) => ({ value: g, label: g })),
+            ]}
+            onChange={setGroupFilter}
+          />
+          <SelectMenu
+            label="Sort references"
+            className="select-menu"
             style={{ width: "auto" }}
-            title="Filter by group"
-            aria-label="Filter by group"
-          >
-            <option value="all">All groups</option>
-            <option value={NO_GROUP}>Ungrouped</option>
-            {groups.map((g) => (
-              <option key={g} value={g}>
-                {g}
-              </option>
-            ))}
-          </select>
-          <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as SortBy)}
-            style={{ width: "auto" }}
-            title="Sort references"
-            aria-label="Sort references"
-          >
-            {SORTS.map((s) => (
-              <option key={s.value} value={s.value}>
-                {s.label}
-              </option>
-            ))}
-          </select>
+            options={SORTS.map((s) => ({ value: s.value, label: s.label }))}
+            onChange={(v) => setSortBy(v as SortBy)}
+          />
           <div className="tool-row">
             <button
               type="button"

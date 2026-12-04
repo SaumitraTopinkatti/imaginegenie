@@ -8,6 +8,7 @@ import { pngDataUrl } from "../mock-api/png.mjs";
 
 const EMU_SUBSET = new Set([
   "composer-empty",
+  "model-menu-open",
   "gallery-populated",
   "lightbox",
   "lightbox-with-refs",
@@ -81,6 +82,16 @@ test("composer-error", async ({ app }) => {
   await app.getByRole("button", { name: /Generate/ }).click();
   await expect(app.locator("#gen-error")).toContainText("API key");
   await scanState(app, "composer-error");
+});
+
+test("model-menu-open", async ({ app }) => {
+  skipUnlessEmu("model-menu-open");
+  // Desktop: fixed popup over the page. Mobile: absolute popup inside the
+  // open composer sheet (same control, same keyboard contract).
+  await ensureComposerOpen(app);
+  await app.getByRole("combobox", { name: "Model", exact: true }).click();
+  await expect(app.getByRole("listbox", { name: "Model" })).toBeVisible();
+  await scanState(app, "model-menu-open");
 });
 
 test("generating", async ({ app }) => {

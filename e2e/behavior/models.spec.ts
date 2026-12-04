@@ -14,6 +14,7 @@ import {
   pickFirstGeneration,
   ensureInpaintControlsOpen,
   awaitRevealSettled,
+  chooseOption,
 } from "../fixtures";
 import { pngDataUrl } from "../mock-api/png.mjs";
 
@@ -31,16 +32,30 @@ async function generate(app: Page, prompt: string) {
   await app.getByRole("button", { name: /Generate/ }).click();
 }
 
+const MODEL_LABELS: Record<string, string> = {
+  seedream: "Seedream 5.0 Pro",
+  seedream55: "Seedream 5.5",
+  qwen: "Qwen Image 3 Pro",
+  flux: "FLUX 3.1 Image",
+  riverflow: "Riverflow v2.6 Pro",
+  krea: "Krea K3 Edit",
+  recraft: "Recraft V4.1 Flash V2",
+};
+
 async function selectModel(app: Page, id: string) {
   await ensureComposerOpen(app);
-  await app.getByLabel("Model", { exact: true }).selectOption(id);
+  await chooseOption(app, "Model", MODEL_LABELS[id]);
+}
+
+async function expectModelValue(app: Page, id: string) {
+  await expect(app.getByRole("combobox", { name: "Model", exact: true })).toHaveAttribute("data-value", id);
 }
 
 test("default is Seedream on load", async ({ app }) => {
   const m = marker("model-default");
   await fillKey(app, "sk-or-test-ok");
   await ensureComposerOpen(app);
-  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
+  await expectModelValue(app, "seedream");
   await generate(app, `default model ${m}`);
   await expect(app.locator(".toasts").getByText("Image ready")).toBeVisible({ timeout: 15000 });
   const reqs = await loggedWithPrompt(m);
@@ -147,7 +162,7 @@ test("model request contract table", async ({ app }) => {
     const m = marker(`model-table-${c.id}`);
     // The drawer closes after each success on mobile: reopen every round.
     await ensureComposerOpen(app);
-    await app.getByLabel("Model", { exact: true }).selectOption(c.id);
+    await chooseOption(app, "Model", MODEL_LABELS[c.id]);
     await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`contract ${c.id} ${m}`);
     await app.getByRole("button", { name: /Generate/ }).click();
     // Toasts linger: scope to the newest one.
@@ -237,7 +252,7 @@ test("Krea blocks below min refs, sends with one ref", async ({ app }) => {
   await app.keyboard.press("Escape");
   await app.locator("#gallery .card").first().getByRole("button", { name: /Retry image/ }).click();
   await ensureComposerOpen(app);
-  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
+  await expectModelValue(app, "seedream");
   await selectModel(app, "krea");
   await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`krea edit ${m}`);
   await app.getByRole("button", { name: /Generate/ }).click();
@@ -296,12 +311,12 @@ test("retry restores the record's model", async ({ app }) => {
   // Cards render newest-first; find each card's retry via its prompt snippet.
   const qwenCard = app.locator("#gallery .card", { hasText: "Qwen seed rec" }).first();
   await qwenCard.getByRole("button", { name: /Retry image/ }).click();
-  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("qwen");
+  await expectModelValue(app, "qwen");
   // Retry opens the composer sheet on mobile: close it before touching another card.
   await app.keyboard.press("Escape");
   const legacyCard = app.locator("#gallery .card", { hasText: "Legacy seed rec" }).first();
   await legacyCard.getByRole("button", { name: /Retry image/ }).click();
-  await expect(app.getByLabel("Model", { exact: true })).toHaveValue("seedream");
+  await expectModelValue(app, "seedream");
 });
 
 test("card foot pins to the bottom across ragged meta rows", async ({ app }) => {

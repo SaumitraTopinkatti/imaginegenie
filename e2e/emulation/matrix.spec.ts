@@ -2,7 +2,7 @@
 // Runs on desktop + mobile projects only (reduced-motion/forced-colors run
 // the states subset instead). Skipped there to keep runtime sane.
 import type { Page } from "@playwright/test";
-import { test, expect, seedLibrary, gotoTab, ensureComposerOpen } from "../fixtures";
+import { test, expect, seedLibrary, gotoTab, ensureComposerOpen, chooseOption } from "../fixtures";
 
 const isEmu = () => test.info().project.name === "reduced-motion" || test.info().project.name === "forced-colors";
 test.beforeEach(() => test.skip(isEmu(), "covered by states subset"));
@@ -34,7 +34,7 @@ test("320px FLUX composer: 6-tier + quality segs, no h-scroll", async ({ app }) 
   await app.setViewportSize({ width: 320, height: 568 });
   await app.reload();
   await ensureComposerOpen(app);
-  await app.getByLabel("Model").selectOption("flux");
+  await chooseOption(app, "Model", "FLUX 3.1 Image");
   await assertNoPageHScroll(app);
   await expect(app.getByRole("button", { name: /^4K/ })).toBeVisible();
   await expect(app.getByRole("button", { name: /^High/ })).toBeVisible();

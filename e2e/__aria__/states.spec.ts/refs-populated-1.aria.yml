@@ -2,16 +2,8 @@
   - button "Drop images here, click to browse, or paste from clipboard PNG · JPG · WebP — resized to max 2048px in browser, then encrypted locally"
   - textbox "Search references":
     - /placeholder: Search names and descriptions…
-  - combobox "Filter by group":
-    - option "All groups" [selected]
-    - option "Ungrouped"
-    - option "chars"
-    - option "places"
-  - combobox "Sort references":
-    - option "Newest first" [selected]
-    - option "Oldest first"
-    - option "Name A–Z"
-    - option "Name Z–A"
+  - combobox "Filter by group": All groups
+  - combobox "Sort references": Newest first
   - button "Clear"
   - article:
     - button "View Teal fox full size": 0.1 KB

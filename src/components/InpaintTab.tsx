@@ -16,6 +16,7 @@ import {
   inpaintCost,
   nearestAspect,
 } from "../lib/inpaint";
+import { acquireActivity } from "../lib/activityLock";
 import { BrushIcon, CloseIcon, CopyIcon, DownloadIcon, GalleryIcon, UploadIcon } from "./icons";
 import { SHEET_MQ, useBottomSheet } from "../lib/useBottomSheet";
 
@@ -311,6 +312,9 @@ export default function InpaintTab({
       setView("after");
       const ctrl = new AbortController();
       abortRef.current = ctrl;
+      // Cross-tab fence: hold the shared activity lock so another tab's
+      // Clear/backup waits instead of racing this paid run.
+      const releaseActivity = await acquireActivity();
       try {
         // One atomic export at run start: images + mask clones. The network
         // hop must never read live editor canvases afterwards (P0).
@@ -394,6 +398,7 @@ export default function InpaintTab({
           }
         }
       } finally {
+        releaseActivity();
         abortRef.current = null;
         setGenerating(false);
         setLoaderDone(true);

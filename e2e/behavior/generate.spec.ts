@@ -1,7 +1,7 @@
 // Generation behavior against the mock API. Each test uses a unique prompt
 // marker and filters the shared request log by it (parallel-safe).
 import type { Page } from "@playwright/test";
-import { test, expect, fillKey, seedLibrary, ensureComposerOpen, loggedWithPrompt, marker } from "../fixtures";
+import { test, expect, fillKey, seedLibrary, ensureComposerOpen, loggedWithPrompt, marker, chooseOption } from "../fixtures";
 
 async function generate(app: Page, prompt: string) {
   await ensureComposerOpen(app);
@@ -77,7 +77,7 @@ test("parallel batches overlap: second starts while first pending", async ({ app
   // run instead of flashing by before the poll notices it.
   await expect(app.getByRole("button", { name: /Generate ·/ })).toBeEnabled();
   await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`second batch ${mb} [[mock:delay,ms=12000]]`);
-  await app.getByLabel("Model", { exact: true }).selectOption("qwen");
+  await chooseOption(app, "Model", "Qwen Image 3 Pro");
   await app.getByRole("button", { name: /Generate ·/ }).click();
   await expect(app.locator(".run-status")).toContainText(/2 batches.*running/, { timeout: 8000 });
   await expect(app.getByRole("button", { name: /Generate ·/ })).toBeEnabled();

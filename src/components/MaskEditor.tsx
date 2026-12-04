@@ -5,6 +5,7 @@ import {
   useImperativeHandle,
   useRef,
   useState,
+  type CSSProperties,
 } from "react";
 import Dialog from "./Dialog";
 import { INPAINT_MAX_DIM, MASK_ALPHA, MASK_COLOR, REDACT_COLOR, maskHasAlpha } from "../lib/inpaint";
@@ -686,6 +687,11 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
             value={brushScreen}
             aria-label={`Brush size, ${brushScreen} pixels on screen`}
             aria-valuetext={`${brushScreen} pixels`}
+            style={
+              {
+                "--brush-pct": `${((brushScreen - MIN_BRUSH_SCREEN) / (MAX_BRUSH_SCREEN - MIN_BRUSH_SCREEN)) * 100}%`,
+              } as CSSProperties
+            }
             onChange={(e) => setBrush(Number(e.target.value))}
           />
         </label>

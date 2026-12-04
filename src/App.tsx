@@ -80,6 +80,7 @@ import {
 import { NEXT_THEME, cycleThemePref, useThemePref, type ThemePref } from "./lib/theme";
 import ReferencesTab from "./components/ReferencesTab";
 import InpaintTab from "./components/InpaintTab";
+import SelectMenu from "./components/SelectMenu";
 import type { Generation, InpaintSource } from "./lib/types";
 import {
   TAB_PATHS,
@@ -91,6 +92,7 @@ import {
 } from "./lib/route";
 import { listReferenceThumbs, loadReferenceImage } from "./lib/library";
 import { navigate, onRoutePop, replaceUrl } from "./lib/historyLayers";
+import { acquireActivity, withExclusiveActivity } from "./lib/activityLock";
 import { useHistoryLayer } from "./lib/useHistoryLayer";
 import { useSwipeDismiss } from "./lib/useSwipeDismiss";
 import { useBottomSheet } from "./lib/useBottomSheet";
@@ -143,6 +145,8 @@ interface Run {
   controller: AbortController;
   count: number;
   startedAt: number;
+  /** Shared cross-tab activity lock, held for the run's whole lifetime. */
+  release: () => void;
 }
 
 function clampCount(n: number): number {
@@ -294,6 +298,9 @@ function GenCard({ g, index, reveal = false, onOpen, onRetry, onCopy, onDownload
         <div className={reveal ? "foot r-foot" : "foot"}>
           <span className="time">{fmtTime(g.createdAt)}</span>
           <span className="actions">
+            {/* No Retry for inpaint records: retryGen refuses them (money
+                risk), so the button stays hidden everywhere. */}
+            {!g.inpaint && (
             <button
               type="button"
               className="icon-btn"
@@ -306,6 +313,7 @@ function GenCard({ g, index, reveal = false, onOpen, onRetry, onCopy, onDownload
             >
               <HistoryIcon size={15} />
             </button>
+            )}
             <button
               type="button"
               className="icon-btn"
@@ -417,16 +425,29 @@ export default function App() {
   }, [runsVersion]);
   /** Ticks the per-slot elapsed captions while any batch runs. */
   const [now, setNow] = useState(() => Date.now());
-  /** Set by Cancel all: remaining cancelled runs to absorb before the single
-   *  summary toast (per-run cancelled toasts stay suppressed meanwhile). */
-  const cancelSummary = useRef(0);
+  /** Set by Cancel all: ids of runs absorbed into the single summary toast
+   *  (per-run cancelled toasts stay suppressed for these ids). A set — not
+   *  a counter — so a late settler can neither double-count nor leak. */
+  const cancelSummary = useRef<Set<string>>(new Set());
   /** A library reload that landed mid-run defers until the last run ends. */
   const reloadPending = useRef(false);
+  /** Ids deleted locally but not yet confirmed gone: reveal merges and stale
+   *  reloads must not resurrect them (delete-during-reveal ghost). */
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  /** Bumped on every local library mutation: lets reloadLibrary drop stale
+   *  in-flight reloads instead of clobbering just-saved records. */
+  const librarySeqRef = useRef(0);
+  /** Bumped on every reloadLibrary call: older in-flight reloads lose. */
+  const reloadSeqRef = useRef(0);
   /** Inpaint run state (via InpaintTab onBusyChange): gates Clear with Studio. */
   const [inpaintBusy, setInpaintBusy] = useState(false);
   const runBusy = runStats.count > 0 || inpaintBusy;
   /** Monotonic slot-key suffix so two batches never share a React key. */
   const slotSeq = useRef(0);
+  /** Mark the library mutated: stale in-flight reloads drop instead of apply. */
+  const bumpLibrarySeq = useCallback(() => {
+    librarySeqRef.current += 1;
+  }, []);
 
   /* ----- library ----- */
   const [generations, setGenerations] = useState<Generation[]>([]);
@@ -708,13 +729,21 @@ export default function App() {
   /* ----- library reload: re-list IDB + decrypt (used by boot/import/clear/cross-tab) ----- */
   const reloadLibrary = useCallback(
     async (opts?: { silent?: boolean }): Promise<number> => {
+      // Capture both clocks: a local mutation (save/delete/clear/import)
+      // or a newer reload landing mid-flight makes this view stale.
+      const seqAt = librarySeqRef.current;
+      const reqAt = ++reloadSeqRef.current;
+      const isStale = () =>
+        librarySeqRef.current !== seqAt || reloadSeqRef.current !== reqAt;
       try {
         const raw = await listRawRecords();
         // A batch is mid-flight: its saves land via slot merge, and a reload
         // now would drop pending ids from `visible`. Defer instead — the
         // last run to settle triggers one silent reload when pending.
-        if (runsRef.current.size > 0) {
-          reloadPending.current = true;
+        // (Studio runs only: inpaint merges straight into state, so an
+        // inpaint run alone must never defer a reload.)
+        if (runsRef.current.size > 0 || isStale()) {
+          if (runsRef.current.size > 0) reloadPending.current = true;
           return -1;
         }
         const out: Generation[] = [];
@@ -744,14 +773,22 @@ export default function App() {
             if (typeof r?.id === "string") bad.push(r.id);
           }
         }
-        // Decrypt took a while: a batch may have started meanwhile.
-        if (runsRef.current.size > 0) {
-          reloadPending.current = true;
+        // Decrypt took a while: a batch may have started meanwhile, or a
+        // local mutation (or a newer reload) landed after the list above.
+        // Applying now would clobber a just-saved record or resurrect a
+        // just-deleted one — drop instead.
+        if (runsRef.current.size > 0 || isStale()) {
+          if (runsRef.current.size > 0) reloadPending.current = true;
           return -1;
         }
-        setGenerations(out);
+        const live = out.filter((g) => !deletedIdsRef.current.has(g.id));
+        const ids = new Set(live.map((g) => g.id));
+        setGenerations(live);
+        // A record deleted remotely mid-reveal must not keep haunting its
+        // slot: drop slots whose result is absent from the reloaded ids.
+        setSlots((prev) => prev.filter((s) => !s.gen || ids.has(s.gen.id)));
         setUnreadableIds(bad);
-        return out.length;
+        return live.length;
       } catch {
         if (!opts?.silent) pushToast("err", "Could not open encrypted library.");
         return -1;
@@ -1039,7 +1076,10 @@ export default function App() {
     const epoch = epochRef.current;
     const runId = uid();
     const startedAt = Date.now();
-    const run: Run = { id: runId, controller: new AbortController(), count, startedAt };
+    const run: Run = { id: runId, controller: new AbortController(), count, startedAt, release: () => {} };
+    // Cross-tab fence: hold the shared activity lock for the run's whole
+    // life so another tab's Clear/backup waits instead of racing paid saves.
+    run.release = await acquireActivity();
     runsRef.current.set(runId, run);
     setRunsVersion((v) => v + 1);
     setNow(startedAt);
@@ -1163,9 +1203,9 @@ export default function App() {
       // NOTE: no setError here — background outcomes toast; the inline box
       // is preflight-only.
       if (aborted) {
-        // Cancel-all path absorbs per-run notes into one summary (see
-        // finally). A lone abort outside Cancel all still says so.
-        if (cancelSummary.current === 0) {
+        // A run Cancel all owns reports through the single summary at
+        // settle; a lone abort outside Cancel all still says so itself.
+        if (!cancelSummary.current.has(runId)) {
           pushToast(
             "info",
             saved.length > 0 ? `Cancelled — saved ${saved.length} of ${count}.` : "Cancelled."
@@ -1193,13 +1233,15 @@ export default function App() {
       // work exactly once (pending reload, cancel summary, drawer close).
       setSlots((prev) => prev.map((s) => (s.runId === runId ? { ...s, done: true } : s)));
       runsRef.current.delete(runId);
+      run.release();
       setRunsVersion((v) => v + 1);
-      if (aborted && cancelSummary.current > 0) {
-        cancelSummary.current -= 1;
-        // The last cancelled run to settle reports for the whole Cancel all.
-        if (cancelSummary.current === 0) {
-          pushToast("info", "Cancelled all running batches.");
-        }
+      // Id-based Cancel-all accounting: this run leaves the set, and the
+      // settle that drains it emits the one summary. No per-run note for
+      // an owned id — even for a late settler.
+      const massCancelled = cancelSummary.current.has(runId);
+      cancelSummary.current.delete(runId);
+      if (massCancelled && cancelSummary.current.size === 0) {
+        pushToast("info", "Cancelled all running batches.");
       }
       if (runsRef.current.size === 0) {
         if (reloadPending.current) {
@@ -1220,7 +1262,13 @@ export default function App() {
       // batch must never strand its slots or its run entry.
       setSlots((prev) => prev.map((s) => (s.runId === runId ? { ...s, done: true } : s)));
       runsRef.current.delete(runId);
+      run.release();
       setRunsVersion((v) => v + 1);
+      const massCancelled = cancelSummary.current.has(runId);
+      cancelSummary.current.delete(runId);
+      if (massCancelled && cancelSummary.current.size === 0) {
+        pushToast("info", "Cancelled all running batches.");
+      }
       pushToast("err", e instanceof Error ? e.message : "Generation failed.");
     }
   }, [clearing, resolveKey, prompt, aspect, resolution, quality, refs, seedStr, countStr, pushToast, modelId, reloadLibrary]);
@@ -1256,11 +1304,11 @@ export default function App() {
 
   /* ----- clear-all double confirm: Dialog keyed per step follows focus ----- */
 
-  /* ----- cancel all: abort every batch; one summary when the last settles ----- */
+  /* ----- cancel all: abort every batch; one summary when the set drains ----- */
   const cancelAllRuns = useCallback(() => {
-    const n = runsRef.current.size;
-    if (n === 0) return;
-    cancelSummary.current = n;
+    const ids = [...runsRef.current.keys()];
+    if (ids.length === 0) return;
+    for (const id of ids) cancelSummary.current.add(id);
     for (const run of runsRef.current.values()) run.controller.abort();
   }, []);
 
@@ -1299,9 +1347,15 @@ export default function App() {
     setSlots((prev) => prev.map((x) => (x.key === key ? { ...x, revealing: true } : x)));
     // Merge once the staggered reveal (image -> prompt -> chips -> foot) finishes.
     window.setTimeout(() => {
-      if (epochRef.current !== epoch) return; // library was cleared meanwhile
+      // A tombstoned record (deleted mid-reveal) or a cleared library must
+      // never merge: drop the slot instead of resurrecting the card.
+      if (epochRef.current !== epoch || deletedIdsRef.current.has(gen.id)) {
+        setSlots((prev) => prev.filter((x) => x.key !== key));
+        return;
+      }
       // A focus/visibility reload may have already listed this record —
       // merge by id so the card never duplicates.
+      bumpLibrarySeq();
       setGenerations((g) => (g.some((x) => x.id === gen.id) ? g : [gen, ...g]));
       broadcastLibChanged();
       setSlots((prev) => prev.filter((x) => x.key !== key));
@@ -1322,14 +1376,25 @@ export default function App() {
 
   /* ----- library ops ----- */
   const delGen = async (id: string) => {
+    // Tombstone first: a reveal merge or a stale reload landing after this
+    // line must not resurrect the card.
+    deletedIdsRef.current.add(id);
+    bumpLibrarySeq();
     setGenerations((g) => g.filter((x) => x.id !== id));
+    // A reveal in flight still holds this result on its slot: drop it now
+    // so the card vanishes immediately instead of merging a ghost.
+    setSlots((prev) => prev.filter((s) => s.gen?.id !== id));
     if (lightbox?.id === id) setLightbox(null);
     setViewer((v) => (v?.gen?.id === id ? null : v));
     try {
       await deleteRecord(id);
       broadcastLibChanged();
     } catch {
+      // The row is still in IDB: lift the tombstone and reload so the card
+      // comes back instead of hiding a record that was never deleted.
+      deletedIdsRef.current.delete(id);
       pushToast("err", "Delete failed in storage.");
+      await reloadLibrary({ silent: true });
     }
     // The opener (the card's Delete button) is gone: land on the gallery.
     galleryRef.current?.focus({ preventScroll: true });
@@ -1344,6 +1409,7 @@ export default function App() {
   const deleteUnreadable = async () => {
     const ids = unreadableIds;
     if (ids.length === 0) return;
+    bumpLibrarySeq();
     try {
       for (const id of ids) {
         try {
@@ -1370,35 +1436,55 @@ export default function App() {
       pushToast("info", "Still generating — wait for the running batch(es) to finish.");
       return;
     }
-    setClearing(true);
-    setGenerations([]);
-    setLightbox(null);
-    setViewer(null);
-    // Drop any in-flight slots and invalidate their pending merges.
-    epochRef.current += 1;
-    setSlots([]);
-    try {
-      await clearRecords();
-      // Confirm against storage before claiming empty: another tab may have
-      // written concurrently. Reconcile instead of showing a stale empty.
-      const remaining = await listRawRecords();
-      if (remaining.length === 0) {
-        pushToast("ok", "Library cleared.");
-      } else {
+    // Cross-tab fence: another tab may hold a live run even when this tab
+    // is idle. Refuse instead of racing its paid saves.
+      const res = await withExclusiveActivity(async () => {
+        setClearing(true);
+        bumpLibrarySeq();
+        setGenerations([]);
+      setLightbox(null);
+      setViewer(null);
+      // Drop any in-flight slots and invalidate their pending merges.
+      epochRef.current += 1;
+      setSlots([]);
+      try {
+        await clearRecords();
+        // Confirm against storage before claiming empty: another tab may have
+        // written concurrently. Reconcile instead of showing a stale empty.
+        const remaining = await listRawRecords();
+        if (remaining.length === 0) {
+          pushToast("ok", "Library cleared.");
+        } else {
+          await reloadLibrary({ silent: true });
+        }
+        broadcastLibChanged();
+      } catch {
+        pushToast("err", "Clear failed in storage.");
         await reloadLibrary({ silent: true });
+      } finally {
+        setClearing(false);
+        // The dialog opener is gone: land on the gallery.
+        galleryRef.current?.focus({ preventScroll: true });
       }
-      broadcastLibChanged();
-    } catch {
-      pushToast("err", "Clear failed in storage.");
-      await reloadLibrary({ silent: true });
-    } finally {
-      setClearing(false);
-      // The dialog opener is gone: land on the gallery.
-      galleryRef.current?.focus({ preventScroll: true });
+    });
+    if (!res.ok) {
+      pushToast("info", "Another tab is generating — try again when it finishes.");
+      return;
     }
+    // A completed clear invalidates every tombstone and the merge clock, so
+    // no stale reload can resurrect a wiped record.
+    deletedIdsRef.current.clear();
+    bumpLibrarySeq();
   };
 
   const retryGen = (g: Generation) => {
+    // Inpaint records carry the wrapped provider prompt: restoring it into
+    // the Studio composer would silently re-bill a different image. They
+    // reopen in Inpaint instead (their Retry buttons stay hidden).
+    if (g.inpaint) {
+      pushToast("info", "Inpaint results reopen in Inpaint — retry is for Studio generations.");
+      return;
+    }
     setPrompt(g.prompt);
     const restoredCaps = modelFor(g.model);
     const norm = normalizeSelection(restoredCaps, g.aspectRatio, g.resolution ?? resolution, g.quality ?? "");
@@ -1425,6 +1511,12 @@ export default function App() {
   };
 
   const openBackupExport = () => {
+    // A local run's records are still landing: don't snapshot a half-written
+    // library into a "complete" backup.
+    if (runBusy) {
+      pushToast("info", "Still generating — wait for the running batch(es) to finish.");
+      return;
+    }
     setBackupPass("");
     setBackupConfirm("");
     setBackupErr("");
@@ -1445,6 +1537,10 @@ export default function App() {
 
   const confirmBackupExport = async () => {
     if (backupBusy || backupPass.length < BACKUP_MIN_PASSPHRASE || backupPass !== backupConfirm) return;
+    if (runBusy) {
+      setBackupErr("Still generating — wait for the running batch(es) to finish.");
+      return;
+    }
     setBackupBusy(true);
     setBackupErr("");
     try {
@@ -1461,6 +1557,10 @@ export default function App() {
 
   const doImportFile = async (f: File) => {
     if (clearing) return;
+    if (runBusy) {
+      pushToast("info", "Still generating — wait for the running batch(es) to finish.");
+      return;
+    }
     try {
       const text = await f.text();
       let peek: { records: number; references: number; hasKeyWrap: boolean };
@@ -1488,19 +1588,38 @@ export default function App() {
 
   const confirmBackupImport = async () => {
     if (!backupDialog || backupDialog.mode !== "import" || backupBusy) return;
+    if (runBusy) {
+      setBackupErr("Still generating — wait for the running batch(es) to finish.");
+      return;
+    }
     const { text, hasKeyWrap } = backupDialog;
     if (hasKeyWrap && backupPass.length < BACKUP_MIN_PASSPHRASE) return;
     setBackupBusy(true);
     setBackupErr("");
     try {
-      const n = await importBackup(text, backupPass);
+      // Cross-tab fence: another tab's live run owns the store right now.
+      // Refuse (dialog stays open) instead of interleaving with paid saves.
+      const res = await withExclusiveActivity(async () => {
+        const n = await importBackup(text, backupPass);
+        await reloadLibrary({ silent: true });
+        broadcastLibChanged();
+        return n;
+      });
+      if (!res.ok) {
+        setBackupErr("Another tab is generating — try again when it finishes.");
+        pushToast("info", "Another tab is generating — try again when it finishes.");
+        return;
+      }
+      const n = res.value;
       setBackupDialog(null);
       const extra = n.references > 0 ? ` (+${n.references} reference(s))` : "";
       const skipped = n.unreadable > 0 ? ` ${n.unreadable} item(s) couldn't be decrypted and were skipped.` : "";
       const legacy = n.legacy ? " Old backup: restores only where made." : "";
       pushToast("ok", `Imported ${n.records} generation(s)${extra}.${skipped}${legacy} Reloading…`);
-      await reloadLibrary({ silent: true });
-      broadcastLibChanged();
+      // Restored rows may reuse ids: drop tombstones and move the clock so
+      // no stale reload can hide or duplicate them.
+      deletedIdsRef.current.clear();
+      bumpLibrarySeq();
     } catch (e) {
       setBackupErr(e instanceof Error ? e.message : "Import failed — not a valid backup.");
     } finally {
@@ -1607,9 +1726,10 @@ export default function App() {
   }, [deepSrc, historyLoading, generations, pushToast]);
   /** Merge an inpaint result by id: a focus reload may already list it. */
   const handleInpaintSaved = useCallback((gen: Generation) => {
+    bumpLibrarySeq();
     setGenerations((prev) => (prev.some((x) => x.id === gen.id) ? prev : [gen, ...prev]));
     broadcastLibChanged();
-  }, []);
+  }, [bumpLibrarySeq]);
   const openInStudio = (g: Generation) => {
     goTo("studio");
     // The tab-switch effect clears the lightbox on commit: open after it.
@@ -1897,19 +2017,17 @@ export default function App() {
               <div className="field-label">
                 <span>Model</span>
               </div>
-              <select
-                className="model-select"
+              <SelectMenu
+                label="Model"
+                className="select-menu model-select"
                 value={modelId}
-                onChange={(e) => switchModel(e.target.value as ModelId)}
-                aria-label="Model"
-                aria-describedby="model-blurb model-source"
-              >
-                {(Object.values(MODELS) as ModelCaps[]).map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+                options={(Object.values(MODELS) as ModelCaps[]).map((m) => ({
+                  value: m.id,
+                  label: m.label,
+                }))}
+                onChange={(v) => switchModel(v as ModelId)}
+                describedBy="model-blurb model-source"
+              />
               <p className="model-blurb" id="model-blurb">{caps.bestFor}</p>
               <p className="model-source" id="model-source">Best-for notes: OpenRouter + provider docs + community tests (ImagineArt, Voyager, TrezaLabs, FontVibe; Dec 2026).</p>
             </div>
@@ -2312,20 +2430,16 @@ export default function App() {
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </div>
-              <select
-                className="aspect-select"
+              <SelectMenu
+                label="Filter by shape"
+                className="select-menu aspect-select"
                 value={aspectFilter}
-                onChange={(e) => setAspectFilter(e.target.value)}
-                title="Filter by shape"
-                aria-label="Filter by shape"
-              >
-                <option value="all">All shapes</option>
-                {ASPECT_RATIOS.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "all", label: "All shapes" },
+                  ...ASPECT_RATIOS.map((a) => ({ value: a, label: a })),
+                ]}
+                onChange={setAspectFilter}
+              />
               <div className="menu-wrap" ref={libMenuRef}>
                 <button
                   ref={libMenuButtonRef}
@@ -2350,6 +2464,8 @@ export default function App() {
                   >
                     <button
                       type="button"
+                      disabled={runBusy}
+                      title={runBusy ? "Wait for running batches to finish" : undefined}
                       onClick={() => {
                         setLibMenuOpen(false);
                         openBackupExport();
@@ -2359,6 +2475,8 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      disabled={runBusy}
+                      title={runBusy ? "Wait for running batches to finish" : undefined}
                       onClick={() => {
                         setLibMenuOpen(false);
                         // The native picker opens no dialog: if it is
@@ -2715,18 +2833,20 @@ export default function App() {
                 )}
               </div>
               <div className="lb-actions">
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => {
-                    void navigator.clipboard
-                      ?.writeText(lightbox.prompt)
-                      .then(() => pushToast("ok", "Prompt copied."))
-                      .catch(() => pushToast("err", "Copy failed."));
-                  }}
-                >
-                  <CopyIcon size={14} /> Copy prompt
-                </button>
+                    <button
+                      type="button"
+                      className="btn btn-small"
+                      onClick={() => {
+                        void navigator.clipboard
+                          // Inpaint stores the wrapped provider prompt: copy
+                          // the user's instruction instead.
+                          ?.writeText(lightbox.inpaint?.instruction ?? lightbox.prompt)
+                          .then(() => pushToast("ok", "Prompt copied."))
+                          .catch(() => pushToast("err", "Copy failed."));
+                      }}
+                    >
+                      <CopyIcon size={14} /> Copy prompt
+                    </button>
                 <button
                   type="button"
                   className="btn btn-small"
@@ -2758,6 +2878,8 @@ export default function App() {
                 >
                   <BrushIcon size={14} /> Inpaint
                 </button>
+                {/* No Retry for inpaint results: they reopen in Inpaint. */}
+                {!lightbox.inpaint && (
                 <button
                   type="button"
                   className="btn btn-small"
@@ -2765,6 +2887,7 @@ export default function App() {
                 >
                   <HistoryIcon size={14} /> Retry
                 </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-small btn-ghost"
@@ -2786,7 +2909,8 @@ export default function App() {
               </div>
             </div>
             </div>
-            <div className="lb-dock" role="group" aria-label="Quick actions">
+            {/* No Retry slot for inpaint results: 3-column dock, no gap. */}
+            <div className={lightbox.inpaint ? "lb-dock lb-dock-3" : "lb-dock"} role="group" aria-label="Quick actions">
               <button
                 type="button"
                 className="btn lb-dock-btn"
@@ -2808,6 +2932,7 @@ export default function App() {
               >
                 <BrushIcon size={16} /> <span>Inpaint</span>
               </button>
+              {!lightbox.inpaint && (
               <button
                 type="button"
                 className="btn lb-dock-btn"
@@ -2815,6 +2940,7 @@ export default function App() {
               >
                 <HistoryIcon size={16} /> <span>Retry</span>
               </button>
+              )}
               <button
                 type="button"
                 className="btn lb-dock-btn"

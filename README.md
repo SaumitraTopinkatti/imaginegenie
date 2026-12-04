@@ -8,11 +8,12 @@ Single-user AI image studio: write a prompt, optionally attach reference images,
 
 Features:
 
-- Composer with model picker (attributed "Best for" helper per model), prompt, aspect ratio, resolution, quality (FLUX) and reference image inputs. Generate stays enabled while batches run (up to 3 concurrent, one status row with Cancel all); Clear waits until they finish
+- Composer with model picker (attributed "Best for" helper per model), prompt, aspect ratio, resolution, quality (FLUX) and reference image inputs. Generate stays enabled while batches run (up to 3 concurrent, one status row with Cancel all); Clear waits until they finish (cross-tab fenced via Web Locks, with backup export/import gated the same way)
 - Gallery with filters and cost tracking
 - References library tab for reusable reference images
 - Inpaint tab: pick a generation or reference, paint a red mask, describe the change ("replace this with a basketball") — the model edits only inside the mask and the unpainted area stays pixel-exact; optional extra reference images (upload, library, or paste, Seedream only) guide the edit
-- Lightbox view for generated images
+- Lightbox view for generated images (Inpaint results show no Retry: their saved prompt is the wrapped provider prompt, so Studio retry would bill a different image — they reopen in Inpaint instead)
+- Custom dropdowns (keyboard-operable button + portalled listbox, desktop + mobile) with custom range/checkbox/details chrome and themed scrollbars that keep native scrolling
 - Light / dark theme: header toggle cycles System → Light → Dark (on phones ≤460px it moves into the drawer foot; default follows the OS); the choice is stored in this browser under `imaginegenie-theme` (not secret)
 - Encrypted IndexedDB store for generations and settings (key held in memory)
 - API-key modal with a truthful Test (checks `GET /key`, shows the key label + remaining limit) and paste-tolerant input (`Bearer ` prefix, quotes, and stray whitespace are cleaned automatically)
