@@ -33,6 +33,43 @@ test("prod build has no e2e hook and boots the real store", async ({ page }) => 
   expect(hits).toEqual([]);
 });
 
+test("UI draft is encrypted by the real store and restored on refresh", async ({ page }) => {
+  await page.goto("/");
+  const prompt = page.getByRole("textbox", { name: "Prompt", exact: true });
+  const text = "Unfinished private landscape";
+  const readPayload = async () => page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open("imaginegenie-ui-cache", 1);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    const rows = await new Promise<Array<{ id: string; payload: { alg: string; iv: string; data: string } }>>((resolve, reject) => {
+      const req = db.transaction("drafts").objectStore("drafts").getAll();
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    db.close();
+    return rows.find((row) => row.id.endsWith(":studio.prompt"))?.payload;
+  });
+  await expect.poll(readPayload).toMatchObject({ alg: "AES-GCM-256", iv: expect.any(String), data: expect.any(String) });
+  const previous = await readPayload();
+  await prompt.fill(text);
+  await expect.poll(async () => (await readPayload())?.data).not.toBe(previous?.data);
+  const stored = await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve) => {
+      const req = indexedDB.open("imaginegenie-ui-cache", 1);
+      req.onsuccess = () => resolve(req.result);
+    });
+    return new Promise<string>((resolve) => {
+      const req = db.transaction("drafts").objectStore("drafts").getAll();
+      req.onsuccess = () => { db.close(); resolve(JSON.stringify(req.result)); };
+    });
+  });
+  expect(stored).not.toContain(text);
+  await page.reload();
+  await expect(prompt).toHaveValue(text);
+});
+
 test("real store lists + decrypts a seeded XOR row", async ({ page }) => {
   await page.goto("/");
   await page.locator("body").waitFor();

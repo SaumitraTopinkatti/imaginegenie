@@ -9,6 +9,7 @@ import {
 } from "react";
 import Dialog from "./Dialog";
 import { INPAINT_MAX_DIM, MASK_ALPHA, MASK_COLOR, REDACT_COLOR, maskHasAlpha } from "../lib/inpaint";
+import { useCachedState } from "../lib/uiCache";
 
 /**
  * Mask editor (D1/D2/D14). Plain Canvas 2D, no deps.
@@ -52,11 +53,34 @@ interface Stroke {
   points: Pt[];
 }
 
+interface MaskHistory {
+  source: string;
+  strokes: Stroke[];
+  redo: Stroke[];
+}
+
+function isMaskHistory(v: unknown): v is MaskHistory | null {
+  if (v === null) return true;
+  if (!v || typeof v !== "object") return false;
+  const h = v as Partial<MaskHistory>;
+  const validStroke = (s: Stroke) => s && ["paint", "redact", "erase"].includes(s.mode) &&
+    Number.isFinite(s.size) && s.size > 0 && Array.isArray(s.points) && s.points.length > 0 &&
+    s.points.every((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+  return typeof h.source === "string" && Array.isArray(h.strokes) && Array.isArray(h.redo) &&
+    h.strokes.every(validStroke) && h.redo.every(validStroke);
+}
+const isMode = (v: unknown): v is Stroke["mode"] => v === "paint" || v === "redact" || v === "erase";
+const isBrushSize = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) &&
+  v >= MIN_BRUSH_SCREEN && v <= MAX_BRUSH_SCREEN;
+
 interface MaskEditorProps {
   /** Source image data URL. A change asks to discard strokes first (Dialog). */
   sourceUrl: string;
   sourceLabel: string;
   onMaskChange?: (info: MaskInfo) => void;
+  onSourceLoaded?: (url: string) => void;
+  onSourceRejected?: () => void;
+  fresh?: boolean;
   /** Increment to close the discard confirm (tab switch hides the section
    *  but portals survive — InpaintTab bumps this when going hidden). */
   dismissDialogsSignal?: number;
@@ -120,7 +144,7 @@ function dilateMask(mask: HTMLCanvasElement, radius: number): HTMLCanvasElement 
 }
 
 const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEditor(
-  { sourceUrl, sourceLabel, onMaskChange, dismissDialogsSignal = 0 },
+  { sourceUrl, sourceLabel, onMaskChange, onSourceLoaded, onSourceRejected, fresh = false, dismissDialogsSignal = 0 },
   ref
 ) {
   const baseRef = useRef<HTMLCanvasElement>(null);
@@ -138,13 +162,21 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
   const loadedUrlRef = useRef<string>("");
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [dims, setDims] = useState({ w: 0, h: 0 });
-  const [mode, setMode] = useState<"paint" | "redact" | "erase">("paint");
-  const [brushScreen, setBrushScreen] = useState(44);
+  const [mode, setMode] = useCachedState<Stroke["mode"]>("inpaint.brushMode", "paint", isMode);
+  const [brushScreen, setBrushScreen] = useCachedState("inpaint.brushSize", 44, isBrushSize);
+  const [history, setHistory] = useCachedState<MaskHistory | null>("inpaint.mask", null, isMaskHistory);
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  const loadSeq = useRef(0);
   const [version, setVersion] = useState(0); // stroke-history generation
   const [coverage, setCoverage] = useState(0);
   const [redactCoverage, setRedactCoverage] = useState(0);
   const [hasRedaction, setHasRedaction] = useState(false);
   const [pendingSource, setPendingSource] = useState<string | null>(null);
+  const pendingSourceRef = useRef(pendingSource);
+  pendingSourceRef.current = pendingSource;
+  const sourceCallbacks = useRef({ onSourceLoaded, onSourceRejected });
+  sourceCallbacks.current = { onSourceLoaded, onSourceRejected };
   // Size preview (N14): shown on every size change, fades ~900ms after last.
   const [previewVisible, setPreviewVisible] = useState(false);
   const previewTimer = useRef<number | null>(null);
@@ -166,7 +198,10 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
   );
   // Tab switch while the discard confirm is open: portals survive hiding.
   useEffect(() => {
-    if (dismissDialogsSignal > 0) setPendingSource(null);
+    if (dismissDialogsSignal > 0 && pendingSourceRef.current) {
+      setPendingSource(null);
+      sourceCallbacks.current.onSourceRejected?.();
+    }
   }, [dismissDialogsSignal]);
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -292,11 +327,13 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
 
   const loadSource = useCallback(
     async (url: string) => {
+      const seq = ++loadSeq.current;
       setStatus("loading");
       try {
         const img = new Image();
         img.src = url;
         await img.decode();
+        if (seq !== loadSeq.current) return;
         const scale = Math.min(1, INPAINT_MAX_DIM / Math.max(img.naturalWidth, img.naturalHeight));
         const w = Math.max(1, Math.round(img.naturalWidth * scale));
         const h = Math.max(1, Math.round(img.naturalHeight * scale));
@@ -315,8 +352,12 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
         baseCanvasRef.current = base;
         maskCanvasRef.current = mask;
         redactMaskCanvasRef.current = redactMask;
-        strokesRef.current = [];
-        redoRef.current = [];
+        // A mask belongs to its exact source. Replaying it on another image
+        // could expose a redacted area or edit the wrong pixels.
+        const saved = fresh ? null : historyRef.current;
+        strokesRef.current = saved?.source === url ? saved.strokes : [];
+        redoRef.current = saved?.source === url ? saved.redo : [];
+        if (saved?.source !== url) setHistory({ source: url, strokes: [], redo: [] });
         liveRef.current = null;
         loadedUrlRef.current = url;
         // Display canvases: React owns width/height attrs (setting them clears,
@@ -330,11 +371,15 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
         setVersion((v) => v + 1);
         notifyMask();
         setStatus("ready");
+        sourceCallbacks.current.onSourceLoaded?.(url);
       } catch {
-        setStatus("error");
+        if (seq === loadSeq.current) {
+          setStatus(loadedUrlRef.current ? "ready" : "error");
+          if (loadedUrlRef.current) sourceCallbacks.current.onSourceRejected?.();
+        }
       }
     },
-    [notifyMask]
+    [notifyMask, setHistory, fresh]
   );
 
   // Source change: adopt directly when blank, else confirm via alertdialog.
@@ -365,6 +410,22 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     }
     baseEl.getContext("2d")?.drawImage(base, 0, 0);
   }, [dims, status]);
+
+  // The display canvases exist at their working size only after commit.
+  useEffect(() => {
+    if (status !== "ready") return;
+    replay();
+    notifyMask();
+  }, [dims, status, replay, notifyMask]);
+
+  const saveHistory = useCallback(() => {
+    if (!loadedUrlRef.current) return;
+    setHistory({
+      source: loadedUrlRef.current,
+      strokes: [...strokesRef.current],
+      redo: [...redoRef.current],
+    });
+  }, [setHistory]);
 
   const eventPoint = useCallback((canvas: HTMLCanvasElement, clientX: number, clientY: number): Pt | null => {
     // Fresh rect per event: layout shifts (resize, sheet) must not skew mapping (N4a).
@@ -458,6 +519,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       redoRef.current = [];
       setVersion((v) => v + 1);
       notifyMask();
+      saveHistory();
     };
     const onUp = (e: PointerEvent) => endStroke(e, true);
     const onCancel = (e: PointerEvent) => endStroke(e, false);
@@ -476,7 +538,7 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
       canvas.removeEventListener("pointercancel", onCancel);
       canvas.removeEventListener("pointerleave", onLeave);
     };
-  }, [status, eventPoint, applyStroke, replay, notifyMask]);
+  }, [status, eventPoint, applyStroke, replay, notifyMask, saveHistory]);
 
   const undo = useCallback(() => {
     const s = strokesRef.current.pop();
@@ -485,7 +547,8 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     replay();
     setVersion((v) => v + 1);
     notifyMask();
-  }, [replay, notifyMask]);
+    saveHistory();
+  }, [replay, notifyMask, saveHistory]);
 
   const redo = useCallback(() => {
     const s = redoRef.current.pop();
@@ -494,7 +557,8 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     replay();
     setVersion((v) => v + 1);
     notifyMask();
-  }, [replay, notifyMask]);
+    saveHistory();
+  }, [replay, notifyMask, saveHistory]);
 
   const clear = useCallback(() => {
     if (strokesRef.current.length === 0) return;
@@ -503,7 +567,8 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
     replay();
     setVersion((v) => v + 1);
     notifyMask();
-  }, [replay, notifyMask]);
+    saveHistory();
+  }, [replay, notifyMask, saveHistory]);
 
   const setBrush = useCallback(
     (n: number) => {
@@ -753,13 +818,19 @@ const MaskEditor = forwardRef<MaskEditorHandle, MaskEditorProps>(function MaskEd
           role="alertdialog"
           labelledBy="discard-mask-title"
           describedBy="discard-mask-desc"
-          onClose={() => setPendingSource(null)}
+          onClose={() => {
+            setPendingSource(null);
+            sourceCallbacks.current.onSourceRejected?.();
+          }}
           overlayClassName="overlay overlay-top overlay-thumb"
         >
           <h3 id="discard-mask-title">Discard mask?</h3>
           <p id="discard-mask-desc">Switching images clears the current paint strokes.</p>
           <div className="confirm-actions">
-            <button type="button" className="btn btn-small" onClick={() => setPendingSource(null)}>
+            <button type="button" className="btn btn-small" onClick={() => {
+              setPendingSource(null);
+              sourceCallbacks.current.onSourceRejected?.();
+            }}>
               Keep painting
             </button>
             <button

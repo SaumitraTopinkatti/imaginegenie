@@ -10,7 +10,7 @@
  * price ambiguous).
  */
 
-export type ModelId = "seedream" | "seedream55" | "qwen" | "flux" | "riverflow" | "krea" | "recraft";
+export type ModelId = "seedream" | "seedream55" | "qwen" | "flux" | "riverflow" | "krea" | "recraft" | "muse";
 
 /** One priced resolution tier. `send:false` = flat tier, never sent. */
 export interface ResolutionTier {
@@ -188,6 +188,24 @@ export const MODELS: Record<ModelId, ModelCaps> = {
     tiers: [{ id: "", price: 0.007, refPrice: 0, send: false }],
     seed: false,
     bestFor: "Fast, ultra-cheap drafts and short-text graphics; text-to-image only.",
+  },
+  muse: {
+    id: "muse",
+    requestId: "meta/muse-image-2",
+    label: "Muse Image 2",
+    short: "Muse",
+    aspects: [
+      "1:1", "1:2", "1:3", "1:4", "1:8", "2:1", "2:3", "3:1",
+      "2.35:1", "3:2", "3:4", "4:1", "4:3", "4:5", "5:2", "5:4",
+      "5:7", "7:5", "8:1", "9:16", "16:9", "9:19.5", "19.5:9",
+      "9:20", "20:9", "9:21", "21:9",
+    ],
+    mainAspects: ["1:1", "4:5", "3:4", "9:16", "16:9", "3:2", "21:9", "2:3"],
+    minRefs: 0,
+    maxRefs: 10,
+    tiers: [{ id: "", price: 0.01, refPrice: 0, send: false }],
+    seed: false,
+    bestFor: "Text-to-image and natural-language edits with consistent subjects and styles across references.",
   },
 };
 

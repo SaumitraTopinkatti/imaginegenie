@@ -19,9 +19,26 @@ import {
 import { acquireActivity } from "../lib/activityLock";
 import { BrushIcon, CloseIcon, CopyIcon, DownloadIcon, GalleryIcon, UploadIcon } from "./icons";
 import { SHEET_MQ, useBottomSheet } from "../lib/useBottomSheet";
+import { useCachedState, useScrollCache } from "../lib/uiCache";
+
+const isString = (v: unknown): v is string => typeof v === "string";
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+const isResolution = (v: unknown): v is Resolution => v === "1K" || v === "2K";
+const isImageUrl = (v: unknown): v is string =>
+  typeof v === "string" && /^data:image\/(png|jpeg|webp);base64,/i.test(v);
+function isSource(v: unknown): v is InpaintSource | null {
+  if (v === null) return true;
+  if (!v || typeof v !== "object") return false;
+  const s = v as Partial<InpaintSource>;
+  return isImageUrl(s.url) && typeof s.label === "string" &&
+    (s.kind === "image" || s.kind === "generation" || s.kind === "reference") &&
+    (s.id === undefined || typeof s.id === "string");
+}
 
 export interface InpaintTabProps {
   hidden: boolean;
+  /** An explicit URL source takes precedence over the cached source. */
+  hasDeepLink?: boolean;
   generations: Generation[];
   resolveKey: () => Promise<string>;
   pushToast: (kind: "ok" | "err" | "info", text: string) => void;
@@ -64,9 +81,15 @@ interface ExtraRef {
   id: string;
   url: string;
 }
+function isExtraRefs(v: unknown): v is ExtraRef[] {
+  return Array.isArray(v) && v.length <= MODELS.seedream.maxRefs && v.every((r) =>
+    r && typeof r.id === "string" && isImageUrl(r.url)
+  );
+}
 
 export default function InpaintTab({
   hidden,
+  hasDeepLink = false,
   generations,
   resolveKey,
   pushToast,
@@ -78,22 +101,26 @@ export default function InpaintTab({
   onSourceChange,
   onBusyChange,
 }: InpaintTabProps) {
-  const [source, setSource] = useState<InpaintSource | null>(null);
+  const [cachedSource, setCachedSource] = useCachedState("inpaint.source", null as InpaintSource | null, isSource);
+  // A requested source can still be rejected by the mask discard dialog.
+  // Cache it only after the editor has actually loaded it.
+  const [source, setSource] = useState<InpaintSource | null>(() => hasDeepLink ? null : cachedSource);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [refPickerOpen, setRefPickerOpen] = useState(false);
   /** Extra references: kept across tab switches; cleared only by their remove buttons. */
-  const [extraRefs, setExtraRefs] = useState<ExtraRef[]>([]);
+  const [extraRefs, setExtraRefs] = useCachedState("inpaint.refs", [] as ExtraRef[], isExtraRefs);
   const [extraDragOver, setExtraDragOver] = useState(false);
   const extraSeq = useRef(0);
   const extraFileInput = useRef<HTMLInputElement>(null);
-  const [instruction, setInstruction] = useState("");
-  const [resolution, setResolution] = useState<Resolution>("1K");
-  const [includeOriginal, setIncludeOriginal] = useState(true);
+  const [instruction, setInstruction] = useCachedState("inpaint.instruction", "", isString);
+  const [resolution, setResolution] = useCachedState<Resolution>("inpaint.resolution", "1K", isResolution);
+  const [includeOriginal, setIncludeOriginal] = useCachedState("inpaint.includeOriginal", true, isBool);
   // Seedream ref cap: base images (2 with the knob on, else 1) + extras <= maxRefs.
   const maxRefs = MODELS.seedream.maxRefs;
   const baseRefCount = includeOriginal ? 2 : 1;
   const extraCap = maxRefs - baseRefCount;
-  const [pixelExact, setPixelExact] = useState(true);
+  const [pixelExact, setPixelExact] = useCachedState("inpaint.pixelExact", true, isBool);
+  const [advancedOpen, setAdvancedOpen] = useCachedState("inpaint.advanced", false, isBool);
   const [generating, setGenerating] = useState(false);
   const [showLoader, setShowLoader] = useState(false);
   const [loaderDone, setLoaderDone] = useState(false);
@@ -113,6 +140,8 @@ export default function InpaintTab({
   // Mobile bottom sheet for the controls (same pattern as Studio's drawer).
   const [sheetOpen, setSheetOpen] = useState(false);
   const sheetRef = useRef<HTMLDivElement>(null);
+  const controlsBodyRef = useRef<HTMLDivElement>(null);
+  useScrollCache("inpaint.controls", controlsBodyRef, !hidden);
   const peekRef = useRef<HTMLButtonElement>(null);
   const { grabProps } = useBottomSheet({
     open: sheetOpen,
@@ -134,16 +163,17 @@ export default function InpaintTab({
   }, [pendingSource, onConsumeSource]);
 
   // Deep-link URL (D18): the active tab owns ?src= via replaceState; App
-  // restores it on goTo("inpaint"). Strokes are never persisted.
+  // restores it on goTo("inpaint").
   const sourceChangeRef = useRef(onSourceChange);
   sourceChangeRef.current = onSourceChange;
   useEffect(() => {
+    if (hasDeepLink && !source) return;
     sourceChangeRef.current(source ? { kind: source.kind, id: source.id } : null);
     if (hidden || !source) return;
     const want = `/inpaint${inpaintSrcParam(source)}`;
     const cur = window.location.pathname + window.location.search;
     if (cur !== want) replaceUrl(want);
-  }, [source, hidden]);
+  }, [source, hidden, hasDeepLink]);
 
   // Going hidden (tab switch, back/forward) closes the picker and any open
   // discard confirm — portals survive the section hiding otherwise.
@@ -505,7 +535,7 @@ export default function InpaintTab({
                   </button>
                 </span>
               </div>
-              <div className="inpaint-controls-body">
+              <div className="inpaint-controls-body" ref={controlsBodyRef}>
               <h2 className="panel-title">
                 Inpaint <span className="title-serif">edits</span>
               </h2>
@@ -664,7 +694,7 @@ export default function InpaintTab({
                   </div>
                 )}
               </div>
-              <details className="inpaint-advanced">
+              <details className="inpaint-advanced" open={advancedOpen} onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}>
                 <summary>Advanced</summary>
                 <label className="check-row">
                   <input
@@ -746,6 +776,11 @@ export default function InpaintTab({
                       ref={editorRef}
                       sourceUrl={source.url}
                       sourceLabel={source.label}
+                      fresh={editorKey > 0}
+                      onSourceLoaded={(url) => {
+                        if (source.url === url) setCachedSource(source);
+                      }}
+                      onSourceRejected={() => setSource(cachedSource)}
                       dismissDialogsSignal={dialogReset}
                       onMaskChange={(info) => {
                         setMaskOk(info.painted);

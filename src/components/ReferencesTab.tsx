@@ -11,6 +11,7 @@ import {
   uid,
 } from "../lib/secureStore";
 import { copyImageDataUrl, downloadDataUrl, fileToDataUrl, isAccepted, makeThumb } from "../lib/images";
+import { useCachedState } from "../lib/uiCache";
 import Dialog from "./Dialog";
 import SelectMenu from "./SelectMenu";
 import {
@@ -78,6 +79,18 @@ interface EditDraft {
   group: string;
 }
 
+const isText = (value: unknown): value is string => typeof value === "string";
+const isSort = (value: unknown): value is SortBy => SORTS.some((s) => s.value === value);
+function isEditDraft(value: unknown): value is EditDraft | null {
+  if (value === null) return true;
+  if (typeof value !== "object" || !value) return false;
+  const d = value as Partial<EditDraft>;
+  return typeof d.id === "string" && /^[a-zA-Z0-9_-]+$/.test(d.id) &&
+    typeof d.name === "string" && d.name.length <= 80 &&
+    typeof d.description === "string" && d.description.length <= 400 &&
+    typeof d.group === "string" && d.group.length <= 40;
+}
+
 export interface ReferencesTabProps {
   /** Load a reference into the composer and jump to the Studio tab. */
   onUseReference: (imageUrl: string) => void;
@@ -95,12 +108,13 @@ export default function ReferencesTab({
 }: ReferencesTabProps) {
   const [items, setItems] = useState<ReferenceItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [libraryReady, setLibraryReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [search, setSearch] = useState("");
-  const [sortBy, setSortBy] = useState<SortBy>("newest");
-  const [groupFilter, setGroupFilter] = useState("all");
-  const [draft, setDraft] = useState<EditDraft | null>(null);
+  const [search, setSearch] = useCachedState("refs.search", "", isText);
+  const [sortBy, setSortBy] = useCachedState<SortBy>("refs.sort", "newest", isSort);
+  const [groupFilter, setGroupFilter] = useCachedState("refs.group", "all", isText);
+  const [draft, setDraft] = useCachedState<EditDraft | null>("refs.draft", null, isEditDraft);
   const [groupSuggestOpen, setGroupSuggestOpen] = useState(false);
   /** Keyboard-highlighted suggestion (ArrowUp/Down + Enter to pick). */
   const [activeSuggest, setActiveSuggest] = useState(0);
@@ -142,6 +156,7 @@ export default function ReferencesTab({
       }
       setItems(out);
       setUnreadableIds(bad);
+      setLibraryReady(true);
       return out.length;
     } catch {
       pushToast("err", "Could not open the encrypted reference library.");
@@ -333,6 +348,16 @@ export default function ReferencesTab({
     for (const i of items) if (i.group) set.add(i.group);
     return [...set].sort((a, b) => a.localeCompare(b));
   }, [items]);
+
+  // Cached selections can refer to items or groups removed in another tab.
+  // Wait for the library to load before reconciling them.
+  useEffect(() => {
+    if (!libraryReady) return;
+    if (draft && !items.some((item) => item.id === draft.id)) setDraft(null);
+    if (groupFilter !== "all" && groupFilter !== NO_GROUP && !groups.includes(groupFilter)) {
+      setGroupFilter("all");
+    }
+  }, [libraryReady, items, draft, groupFilter, groups, setDraft, setGroupFilter]);
 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();

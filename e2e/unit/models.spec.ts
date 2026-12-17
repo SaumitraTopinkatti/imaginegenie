@@ -1,4 +1,4 @@
-// Unit spec for the 7-model caps table + request-body pipeline. No `app`
+// Unit spec for the model caps table + request-body pipeline. No `app`
 // fixture: imports the pure modules directly (Playwright transpiles TS) and
 // never touches the network. Desktop only: project-independent assertions.
 import { test, expect } from "@playwright/test";
@@ -30,7 +30,7 @@ test.beforeEach(() => {
 
 test("contract matches MODELS: no drift", () => {
   const ids = Object.keys(MODELS) as ModelId[];
-  expect(ids).toHaveLength(7);
+  expect(ids).toHaveLength(8);
   const contractIds = Object.keys(CONTRACT).filter((k) => !k.startsWith("$"));
   expect(contractIds.sort()).toEqual(ids.map((id) => MODELS[id].requestId).sort());
   for (const id of ids) {
@@ -124,8 +124,22 @@ test("buildImageBody exact keys per model", () => {
   expect(imagePrice(MODELS.flux, "4K", "low")).toBeCloseTo(0.11, 9);
 });
 
+test("Muse supports ten references and its full aspect list at a flat price", () => {
+  const refs = Array.from({ length: 10 }, (_, i) => `data:image/png;base64,${i}`);
+  const params = { prompt: "edit", aspect_ratio: "1:8", resolution: "", refs };
+  const body = buildImageBody(MODELS.muse, params);
+  expect(body.model).toBe("meta/muse-image-2");
+  expect(body.aspect_ratio).toBe("1:8");
+  expect(body.input_references).toHaveLength(10);
+  expect("resolution" in body).toBe(false);
+  expect(imagePrice(MODELS.muse, "")).toBe(0.01);
+  expect(refPrice(MODELS.muse, "")).toBe(0);
+  expect(modelFor("meta/muse-image-2").id).toBe("muse");
+  expect(() => buildImageBody(MODELS.muse, { ...params, refs: [...refs, refs[0]] })).toThrow(/up to 10 references/);
+});
+
 test("seedless models throw when a seed is passed", () => {
-  for (const id of ["flux", "riverflow", "recraft"] as ModelId[]) {
+  for (const id of ["flux", "riverflow", "recraft", "muse"] as ModelId[]) {
     expect(() =>
       buildImageBody(MODELS[id], { prompt: "p", aspect_ratio: "1:1", resolution: "1K", refs: [], seed: 7 })
     ).toThrow(/does not support seeds/);

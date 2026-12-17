@@ -28,7 +28,7 @@ test("click opens: listbox, controls, activedescendant, Esc returns focus", asyn
   await expect(box).toBeFocused();
   const controls = await box.getAttribute("aria-controls");
   expect(controls).toBeTruthy();
-  await expect(app.locator(`#${controls} [role="option"]`)).toHaveCount(7);
+  await expect(app.locator(`#${controls} [role="option"]`)).toHaveCount(8);
   await expect(box).toHaveAttribute("aria-activedescendant", new RegExp(`${controls}-opt-0$`));
   await app.keyboard.press("Escape");
   await expect(modelMenu(app)).toBeHidden();
@@ -54,15 +54,15 @@ test("arrows wrap, Home/End jump, typeahead q, Enter commits", async ({ app }) =
   await ensureComposerOpen(app);
   const box = modelBox(app);
   await box.click();
-  // First option active: ArrowUp wraps to the last (Recraft, index 6).
+  // First option active: ArrowUp wraps to the last (Muse, index 7).
   await app.keyboard.press("ArrowUp");
   let active = await box.getAttribute("aria-activedescendant");
-  expect(active).toMatch(/-opt-6$/);
+  expect(active).toMatch(/-opt-7$/);
   await app.keyboard.press("ArrowDown");
   active = await box.getAttribute("aria-activedescendant");
   expect(active).toMatch(/-opt-0$/);
   await app.keyboard.press("End");
-  expect(await box.getAttribute("aria-activedescendant")).toMatch(/-opt-6$/);
+  expect(await box.getAttribute("aria-activedescendant")).toMatch(/-opt-7$/);
   await app.keyboard.press("Home");
   expect(await box.getAttribute("aria-activedescendant")).toMatch(/-opt-0$/);
   // Typeahead "q" lands on Qwen Image 3 Pro (index 2); Enter selects it.

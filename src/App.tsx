@@ -96,6 +96,7 @@ import { acquireActivity, withExclusiveActivity } from "./lib/activityLock";
 import { useHistoryLayer } from "./lib/useHistoryLayer";
 import { useSwipeDismiss } from "./lib/useSwipeDismiss";
 import { useBottomSheet } from "./lib/useBottomSheet";
+import { uiCacheFailed, useCachedState, useScrollCache, useWindowScrollCache } from "./lib/uiCache";
 import DenoiseFrame from "./components/DenoiseFrame";
 import Dialog, { hasOpenDialog } from "./components/Dialog";
 import logoUrl from "./assets/logo.png";
@@ -116,6 +117,28 @@ interface RefItem {
   id: string;
   url: string;
 }
+
+const cachedText = (v: unknown): v is string => typeof v === "string" && v.length <= 4000;
+const cachedModel = (v: unknown): v is ModelId => typeof v === "string" && Object.prototype.hasOwnProperty.call(MODELS, v);
+interface TextSelection { start: number; end: number }
+const cachedSelection = (v: unknown): v is TextSelection => {
+  if (!v || typeof v !== "object") return false;
+  const s = v as Partial<TextSelection>;
+  return Number.isInteger(s.start) && Number.isInteger(s.end) &&
+    s.start! >= 0 && s.end! >= s.start! && s.end! <= 4000;
+};
+const cachedRefs = (v: unknown): v is RefItem[] => {
+  if (!Array.isArray(v) || v.length > Math.max(...Object.values(MODELS).map((m) => m.maxRefs))) return false;
+  const ids = new Set<string>();
+  return v.every((r: unknown) => {
+    if (!r || typeof r !== "object") return false;
+    const item = r as Partial<RefItem>;
+    if (typeof item.id !== "string" || ids.has(item.id) || typeof item.url !== "string" ||
+        !/^data:image\/(png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(item.url)) return false;
+    ids.add(item.id);
+    return true;
+  });
+};
 
 const MAX_PROMPT = 4000;
 const MAX_COUNT = 4;
@@ -380,14 +403,22 @@ export default function App() {
   const [keyModalOpen, setKeyModalOpen] = useState(false);
 
   /* ----- composer ----- */
-  const [prompt, setPrompt] = useState("");
-  const [modelId, setModelId] = useState<ModelId>(DEFAULT_MODEL);
+  const [prompt, setPrompt] = useCachedState("studio.prompt", "", cachedText);
+  const [promptSelection, setPromptSelection] = useCachedState<TextSelection>("studio.promptSelection", { start: 0, end: 0 }, cachedSelection);
+  const promptSelectionRef = useRef(promptSelection);
+  promptSelectionRef.current = promptSelection;
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+  const [modelId, setModelId] = useCachedState("studio.model", DEFAULT_MODEL, cachedModel);
   const caps = MODELS[modelId];
-  const [aspect, setAspect] = useState<string>("auto");
-  const [resolution, setResolution] = useState<string>("1K");
-  const [quality, setQuality] = useState<string>("");
-  const [seedStr, setSeedStr] = useState("");
-  const [refs, setRefs] = useState<RefItem[]>([]);
+  const [aspect, setAspect] = useCachedState("studio.aspect", caps.aspects.includes("auto") ? "auto" : "1:1",
+    (v): v is string => typeof v === "string" && caps.aspects.includes(v));
+  const [resolution, setResolution] = useCachedState("studio.resolution", nearestTierId(caps, "1K"),
+    (v): v is string => typeof v === "string" && (supportsResolution(caps) ? caps.tiers.some((t) => t.send && t.id === v) : v === ""));
+  const [quality, setQuality] = useCachedState("studio.quality", caps.defaultQuality ?? "",
+    (v): v is string => typeof v === "string" && (caps.quality ? caps.quality.includes(v) : v === ""));
+  const [seedStr, setSeedStr] = useCachedState("studio.seed", "",
+    (v): v is string => typeof v === "string" && v.length <= 32 && (caps.seed || v === ""));
+  const [refs, setRefs] = useCachedState<RefItem[]>("studio.refs", [], cachedRefs);
   const refSeq = useRef(0);
   const newRefId = () => `r${Date.now().toString(36)}-${refSeq.current++}`;
   const toRefItems = (urls: string[]): RefItem[] =>
@@ -396,7 +427,8 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   /* ----- generation: concurrent batches, no global lock ----- */
-  const [countStr, setCountStr] = useState("1");
+  const [countStr, setCountStr] = useCachedState("studio.count", "1",
+    (v): v is string => typeof v === "string" && /^(?:[1-4])?$/.test(v));
   const [error, setError] = useState("");
   const [slots, setSlots] = useState<Slot[]>([]);
   const epochRef = useRef(0);
@@ -457,10 +489,13 @@ export default function App() {
   const [degraded, setDegraded] = useState("");
   /** Ids of stored rows that no longer decrypt (key missing): deletable. */
   const [unreadableIds, setUnreadableIds] = useState<string[]>([]);
-  const [search, setSearch] = useState("");
-  const [aspectFilter, setAspectFilter] = useState("all");
+  const [search, setSearch] = useCachedState("studio.search", "", cachedText);
+  const [aspectFilter, setAspectFilter] = useCachedState("studio.filter", "all",
+    (v): v is string => typeof v === "string" && (v === "all" || ASPECT_RATIOS.includes(v)));
   const [lightbox, setLightbox] = useState<Generation | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useCachedState("studio.sheetOpen", false,
+    (v): v is boolean => typeof v === "boolean" && (!v ||
+      ((tabFromPath(window.location.pathname) ?? "studio") === "studio" && window.matchMedia("(max-width: 900px)").matches)));
   const [pendingDelete, setPendingDelete] = useState<Generation | null>(null);
   const [clearStep, setClearStep] = useState<0 | 1 | 2>(0);
   const [clearText, setClearText] = useState("");
@@ -492,6 +527,7 @@ export default function App() {
   const clearCancelRef = useRef<HTMLButtonElement>(null);
   const clearInputRef = useRef<HTMLInputElement>(null);
   const asideRef = useRef<HTMLElement>(null);
+  const composerTopRef = useRef<HTMLDivElement>(null);
   const peekRef = useRef<HTMLButtonElement>(null);
   // Studio's sheet runs on the shared hook (same behaviour as the inline
   // effects it replaces): desktop auto-close, scroll lock, focus trap, Esc,
@@ -514,6 +550,17 @@ export default function App() {
   const navRef = useRef<HTMLElement>(null);
   const navToggleRef = useRef<HTMLButtonElement>(null);
   const galleryRef = useRef<HTMLElement>(null);
+  useWindowScrollCache(tab, tab !== "studio" || !historyLoading);
+  useScrollCache("studio.gallery", galleryRef, tab === "studio" && !historyLoading);
+  useScrollCache("studio.composer", composerTopRef, tab === "studio" && window.matchMedia("(min-width: 901px)").matches);
+  useScrollCache("studio.sheet", asideRef, tab === "studio" && drawerOpen);
+  useScrollCache("studio.promptScroll", promptRef, tab === "studio");
+  useEffect(() => {
+    if (tab !== "studio" || !promptRef.current) return;
+    const el = promptRef.current;
+    const { start, end } = promptSelectionRef.current;
+    el.setSelectionRange(Math.min(start, el.value.length), Math.min(end, el.value.length));
+  }, [tab]);
   /** Deep-linkable part of the inpaint URL (D18): kept in a ref, reported by
    *  InpaintTab via onInpaintSourceChange and set by entry points. */
   const inpaintSrcKey = useRef<{ kind: string; id?: string } | null>(null);
@@ -592,7 +639,8 @@ export default function App() {
     el?.focus({ preventScroll: true });
   }, [tab, inpaintSeen]);
   const [referenceCount, setReferenceCount] = useState(0);
-  const [showMoreShapes, setShowMoreShapes] = useState(false);
+  const [showMoreShapes, setShowMoreShapes] = useCachedState("studio.moreShapes", false,
+    (v): v is boolean => typeof v === "boolean");
   const [libMenuOpen, setLibMenuOpen] = useState(false);
   const libMenuRef = useRef<HTMLDivElement>(null);
   const libMenuButtonRef = useRef<HTMLButtonElement>(null);
@@ -709,6 +757,18 @@ export default function App() {
       window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4200);
     }
   }, []);
+
+  const cacheWarningShown = useRef(false);
+  useEffect(() => {
+    const warn = () => {
+      if (cacheWarningShown.current || cryptoDegraded()) return;
+      cacheWarningShown.current = true;
+      pushToast("err", "UI drafts could not be saved on this device. Changes may not survive a refresh.");
+    };
+    window.addEventListener("imaginegenie-ui-cache-error", warn);
+    if (uiCacheFailed()) warn();
+    return () => window.removeEventListener("imaginegenie-ui-cache-error", warn);
+  }, [pushToast]);
 
   const dismissToast = useCallback((id: number) => {
     setToasts((t) => t.filter((x) => x.id !== id));
@@ -1738,7 +1798,10 @@ export default function App() {
 
   /* switching tabs tears down composer-scoped UI (dialogs portal to body, so
      the full-size viewer must close here; InpaintTab closes its own) */
+  const previousTabRef = useRef(tab);
   useEffect(() => {
+    if (previousTabRef.current === tab) return;
+    previousTabRef.current = tab;
     setDrawerOpen(false);
     setLightbox(null);
     setViewer(null);
@@ -2006,7 +2069,7 @@ export default function App() {
                 </button>
               </span>
             </div>
-            <div className="composer-top">
+            <div className="composer-top" ref={composerTopRef}>
             <div className="composer-head">
             <h2 className="composer-title">
               New <span className="title-serif">image</span>
@@ -2040,6 +2103,7 @@ export default function App() {
                 </span>
               </div>
               <textarea
+                ref={promptRef}
                 className="prompt"
                 aria-label="Prompt"
                 aria-required="true"
@@ -2047,7 +2111,11 @@ export default function App() {
                 placeholder="A cozy cabin in a snowy forest at dusk, warm windows, illustration…"
                 value={prompt}
                 maxLength={MAX_PROMPT}
-                onChange={(e) => setPrompt(e.target.value)}
+                onChange={(e) => {
+                  setPrompt(e.target.value);
+                  setPromptSelection({ start: e.target.selectionStart, end: e.target.selectionEnd });
+                }}
+                onSelect={(e) => setPromptSelection({ start: e.currentTarget.selectionStart, end: e.currentTarget.selectionEnd })}
               />
             </div>
 
@@ -2656,6 +2724,7 @@ export default function App() {
           onSaved={handleInpaintSaved}
           onOpenInStudio={openInStudio}
           pendingSource={inpaintSource}
+          hasDeepLink={deepSrc !== null}
           onConsumeSource={() => setInpaintSource(null)}
           onSourceChange={onInpaintSourceChange}
           onBusyChange={setInpaintBusy}

@@ -1,4 +1,4 @@
-// Multi-model behavior: Studio offers 7 OpenRouter image models with
+// Multi-model behavior: Studio offers OpenRouter image models with
 // per-model caps, controls and request shapes. Roles/names only.
 import type { Page } from "@playwright/test";
 import {
@@ -25,6 +25,7 @@ const FLUX_ID = "black-forest-labs/flux-3-1-image";
 const RIVERFLOW_ID = "sourceful/riverflow-v2.6-pro";
 const KREA_ID = "krea/k3-edit";
 const RECRAFT_ID = "recraft/recraft-v4.1-flash-v2";
+const MUSE_ID = "meta/muse-image-2";
 
 async function generate(app: Page, prompt: string) {
   await ensureComposerOpen(app);
@@ -40,6 +41,7 @@ const MODEL_LABELS: Record<string, string> = {
   riverflow: "Riverflow v2.6 Pro",
   krea: "Krea K3 Edit",
   recraft: "Recraft V4.1 Flash V2",
+  muse: "Muse Image 2",
 };
 
 async function selectModel(app: Page, id: string) {
@@ -157,6 +159,7 @@ test("model request contract table", async ({ app }) => {
     { id: "riverflow", model: RIVERFLOW_ID, aspect: "1:1", resolution: "1K" },
     { id: "flux", model: FLUX_ID, aspect: "1:1", resolution: "1K", quality: "low" },
     { id: "recraft", model: RECRAFT_ID, aspect: "1:1", resolution: undefined },
+    { id: "muse", model: MUSE_ID, aspect: "1:1", resolution: undefined },
   ];
   for (const c of cases) {
     const m = marker(`model-table-${c.id}`);
@@ -165,8 +168,9 @@ test("model request contract table", async ({ app }) => {
     await chooseOption(app, "Model", MODEL_LABELS[c.id]);
     await app.getByRole("textbox", { name: "Prompt", exact: true }).fill(`contract ${c.id} ${m}`);
     await app.getByRole("button", { name: /Generate/ }).click();
-    // Toasts linger: scope to the newest one.
-    await expect(app.locator(".toasts").getByText("Image ready").last()).toBeVisible({ timeout: 15000 });
+    // Prior success toasts can linger while the next request is still pending.
+    await expect.poll(async () => (await loggedWithPrompt(m)).length, { timeout: 15000 }).toBe(1);
+    await expect(app.locator(".run-status")).toHaveCount(0, { timeout: 15000 });
     const reqs = await loggedWithPrompt(m);
     expect(reqs, c.id).toHaveLength(1);
     const b = reqs[0].body as Record<string, unknown>;

@@ -1,6 +1,6 @@
 # imaginegenie
 
-Vite + React image generation app with 7 OpenRouter image models (Seedream 5.0 Pro default, Seedream 5.5, Qwen Image 3 Pro, FLUX 3.1, Riverflow v2.6 Pro, Krea K3 Edit, Recraft V4.1 Flash V2).
+Vite + React image generation app with 8 OpenRouter image models (Seedream 5.0 Pro default, Seedream 5.5, Qwen Image 3 Pro, FLUX 3.1, Riverflow v2.6 Pro, Krea K3 Edit, Recraft V4.1 Flash V2, Muse Image 2).
 
 ## What it does
 
@@ -16,6 +16,7 @@ Features:
 - Custom dropdowns (keyboard-operable button + portalled listbox, desktop + mobile) with custom range/checkbox/details chrome and themed scrollbars that keep native scrolling
 - Light / dark theme: header toggle cycles System → Light → Dark (on phones ≤460px it moves into the drawer foot; default follows the OS); the choice is stored in this browser under `imaginegenie-theme` (not secret)
 - Encrypted IndexedDB store for generations and settings (key held in memory)
+- Refresh restores per-tab drafts, settings, selections and scroll positions, including inpaint strokes and reference images. Drafts are encrypted locally; they are not included in library backups.
 - API-key modal with a truthful Test (checks `GET /key`, shows the key label + remaining limit) and paste-tolerant input (`Bearer ` prefix, quotes, and stray whitespace are cleaned automatically)
 
 Model notes: Krea K3 Edit is edit-only (needs a reference image); Recraft V4.1 Flash V2 is text-to-image only (no refs/resolution); FLUX 3.1 exposes Low/High quality; Riverflow caps requests at 4.5MB. "Best for" notes are attributed to OpenRouter/provider docs/community tests.
@@ -24,8 +25,7 @@ Model notes: Krea K3 Edit is edit-only (needs a reference image); Recraft V4.1 F
 
 Each section has its own URL (History API, no router library): `/` Studio,
 `/references`, `/inpaint` (optional `?src=gen:<id>` / `?src=ref:<id>` deep
-link that restores the source image after a refresh — strokes are never
-persisted). Back/forward switch sections; unknown paths land on `/`.
+link that restores the source image after a refresh). Back/forward switch sections; unknown paths land on `/`.
 Deploys need the SPA fallback in `public/_redirects` (`/* /index.html 200`).
 
 ## Setup
