@@ -70,6 +70,42 @@ test("UI draft is encrypted by the real store and restored on refresh", async ({
   await expect(prompt).toHaveValue(text);
 });
 
+test("editing a reference deleted in another tab cannot recreate it", async ({ page, context }) => {
+  await page.goto("/references");
+  const image = pngDataUrl(64, 64, "solid");
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "Amber.png", mimeType: "image/png", buffer: Buffer.from(image.split(",")[1], "base64"),
+  });
+  await page.getByRole("button", { name: "Edit Amber" }).click();
+  await page.getByRole("textbox", { name: "Reference name" }).fill("Renamed");
+
+  // Simulate a deletion committed in another tab before its broadcast arrives.
+  const other = await context.newPage();
+  await other.goto("/references");
+  await other.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open("imaginegenie", 2);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("references", "readwrite");
+      tx.objectStore("references").clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+  });
+  await other.close();
+  await page.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByText("Could not save the changes.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Edit Renamed" })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Edit Renamed" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Edit Amber" })).toHaveCount(0);
+});
+
 test("real store lists + decrypts a seeded XOR row", async ({ page }) => {
   await page.goto("/");
   await page.locator("body").waitFor();

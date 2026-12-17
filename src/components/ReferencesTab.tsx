@@ -9,6 +9,7 @@ import {
   saveReference,
   subscribeLibChanged,
   uid,
+  updateReference,
 } from "../lib/secureStore";
 import { copyImageDataUrl, downloadDataUrl, fileToDataUrl, isAccepted, makeThumb } from "../lib/images";
 import { useCachedState } from "../lib/uiCache";
@@ -131,8 +132,20 @@ export default function ReferencesTab({
   const lastEditedRef = useRef<string | null>(null);
   /** Draft id already given its open-focus: typing in draft fields must not refocus. */
   const focusedDraftId = useRef<string | null>(null);
+  const reloadSeq = useRef(0);
+  const mutations = useRef(0);
+  const beginMutation = useCallback(() => {
+    mutations.current += 1;
+    reloadSeq.current += 1;
+  }, []);
+  const endMutation = useCallback(() => {
+    mutations.current -= 1;
+    reloadSeq.current += 1;
+  }, []);
 
   const reload = useCallback(async () => {
+    if (mutations.current > 0) return -1;
+    const seq = ++reloadSeq.current;
     try {
       const raw = await listRawReferences();
       const out: ReferenceItem[] = [];
@@ -154,12 +167,13 @@ export default function ReferencesTab({
           if (typeof r?.id === "string") bad.push(r.id);
         }
       }
+      if (seq !== reloadSeq.current || mutations.current > 0) return -1;
       setItems(out);
       setUnreadableIds(bad);
       setLibraryReady(true);
       return out.length;
     } catch {
-      pushToast("err", "Could not open the encrypted reference library.");
+      if (seq === reloadSeq.current) pushToast("err", "Could not open the encrypted reference library.");
       return -1;
     }
   }, [pushToast]);
@@ -193,6 +207,7 @@ export default function ReferencesTab({
         return;
       }
       setBusy(true);
+      beginMutation();
       try {
         const base = Date.now();
         let added = 0;
@@ -211,16 +226,17 @@ export default function ReferencesTab({
           });
           added++;
         }
-        await reload();
         broadcastLibChanged();
         pushToast("ok", `${added} reference${added === 1 ? "" : "s"} saved to the library.`);
       } catch {
         pushToast("err", "Could not save that image.");
       } finally {
+        endMutation();
+        await reload();
         setBusy(false);
       }
     },
-    [busy, pushToast, reload]
+    [busy, pushToast, reload, beginMutation, endMutation]
   );
 
   /* paste images straight into the library while this tab is open */
@@ -267,24 +283,25 @@ export default function ReferencesTab({
     const name = draft.name.trim().slice(0, 80);
     const description = draft.description.trim().slice(0, 400);
     const group = draft.group.trim().slice(0, 40);
+    beginMutation();
     setDraft(null);
     setItems((cur) =>
       cur.map((i) => (i.id === target.id ? { ...i, name, description, group } : i))
     );
     try {
-      const raw = await listRawReferences();
-      const rec = raw.find((r) => r.id === target.id);
-      if (!rec) throw new Error("missing");
-      await saveReference({ ...rec, name, description, group });
+      if (!(await updateReference(target.id, { name, description, group }))) throw new Error("missing");
       broadcastLibChanged();
     } catch {
       pushToast("err", "Could not save the changes.");
+    } finally {
+      endMutation();
       void reload();
     }
   };
 
   const remove = async (item: ReferenceItem) => {
     setPendingDelete(null);
+    beginMutation();
     setItems((cur) => cur.filter((i) => i.id !== item.id));
     try {
       await deleteReference(item.id);
@@ -292,6 +309,8 @@ export default function ReferencesTab({
       pushToast("ok", "Reference deleted.");
     } catch {
       pushToast("err", "Delete failed in storage.");
+    } finally {
+      endMutation();
       void reload();
     }
     // The dialog opener is gone: land on the library section.
@@ -300,15 +319,17 @@ export default function ReferencesTab({
 
   const clearAll = async () => {
     setConfirmClear(false);
+    beginMutation();
     setItems([]);
     try {
       await clearReferences();
       const remaining = await listRawReferences();
       if (remaining.length === 0) pushToast("ok", "Reference library cleared.");
-      else await reload();
       broadcastLibChanged();
     } catch {
       pushToast("err", "Clear failed in storage.");
+    } finally {
+      endMutation();
       void reload();
     }
     sectionRef.current?.focus({ preventScroll: true });
@@ -327,6 +348,7 @@ export default function ReferencesTab({
   const deleteUnreadable = async () => {
     const ids = unreadableIds;
     if (ids.length === 0) return;
+    beginMutation();
     try {
       for (const id of ids) {
         try {
@@ -335,11 +357,13 @@ export default function ReferencesTab({
           /* keep going; reload reconciles */
         }
       }
-      await reload();
       broadcastLibChanged();
       pushToast("ok", `Removed ${ids.length} unreadable item(s).`);
     } catch {
       pushToast("err", "Could not remove unreadable items.");
+    } finally {
+      endMutation();
+      await reload();
     }
   };
 

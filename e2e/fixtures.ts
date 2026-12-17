@@ -115,7 +115,7 @@ export interface SeedOpts {
     model?: string;
     inpaint?: InpaintMeta;
   }>;
-  references?: Array<{ name?: string; description?: string; group?: string; imageUrl?: string }>;
+  references?: Array<{ name?: string; description?: string; group?: string; imageUrl?: string; thumbUrl?: string }>;
 }
 
 export async function seedLibrary(page: Page, opts: SeedOpts) {

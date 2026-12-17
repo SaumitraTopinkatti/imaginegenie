@@ -413,6 +413,33 @@ export async function saveReference(r: StoredReference): Promise<void> {
   }
 }
 
+/** Update metadata only if the reference still exists in this transaction. */
+export async function updateReference(
+  id: string,
+  metadata: Pick<StoredReference, "name" | "description" | "group">
+): Promise<boolean> {
+  const db = await openDb();
+  try {
+    return await new Promise<boolean>((resolve, reject) => {
+      const tx = db.transaction("references", "readwrite");
+      const store = tx.objectStore("references");
+      const request = store.get(id);
+      let updated = false;
+      request.onsuccess = () => {
+        const current = request.result as StoredReference | undefined;
+        if (!current) return;
+        store.put({ ...current, ...metadata });
+        updated = true;
+      };
+      tx.oncomplete = () => resolve(updated);
+      tx.onerror = () => reject(tx.error || new Error("Update failed."));
+      tx.onabort = () => reject(tx.error || new Error("Update failed."));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 export async function listRawReferences(): Promise<StoredReference[]> {
   const db = await openDb();
   try {

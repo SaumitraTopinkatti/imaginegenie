@@ -12,6 +12,29 @@ const writes = new Map<string, { pending: string | null; running: boolean }>();
 let database: IDBDatabase | null = null;
 let session = "";
 let failure = false;
+
+/** Hold an exclusive lock for this document's lifetime. Duplicated tabs can
+ * inherit sessionStorage, so a second live document must fork the drafts.
+ * Browsers without Web Locks always fork a previous session on startup.
+ */
+function claimSession(id: string): Promise<boolean> {
+  if (!navigator.locks) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    try {
+      void navigator.locks.request(`imaginegenie-ui-cache:${id}`, { ifAvailable: true }, (lock) => {
+        if (!lock) { resolve(false); return; }
+        resolve(true);
+        return new Promise<void>((release) => {
+          window.addEventListener("pagehide", (event) => {
+            if (!event.persisted) release();
+          }, { once: true });
+        });
+      }).catch(() => resolve(false));
+    } catch {
+      resolve(false);
+    }
+  });
+}
 function reportFailure(): void {
   if (failure) return;
   failure = true;
@@ -33,8 +56,12 @@ export async function loadUiCache(): Promise<void> {
 
   async function load(): Promise<void> {
   try {
-    session = sessionStorage.getItem(SESSION_KEY) || crypto.randomUUID();
-    sessionStorage.setItem(SESSION_KEY, session);
+    const previous = sessionStorage.getItem(SESSION_KEY);
+    const validPrevious = previous && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(previous)
+      ? previous : null;
+    session = validPrevious && await claimSession(validPrevious) ? validPrevious : crypto.randomUUID();
+    if (session !== validPrevious) await claimSession(session);
+    if (expired) return;
     await initCrypto();
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DB, 1);
@@ -44,8 +71,9 @@ export async function loadUiCache(): Promise<void> {
       request.onblocked = () => reject(new Error("UI cache is blocked"));
     });
     if (expired) { db.close(); return; }
+    const sourceSession = validPrevious ?? session;
     const rows = await new Promise<Entry[]>((resolve, reject) => {
-      const prefix = `${session}:`;
+      const prefix = `${sourceSession}:`;
       const req = db.transaction(STORE, "readonly").objectStore(STORE)
         .getAll(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
       req.onsuccess = () => resolve(req.result as Entry[]);
@@ -53,15 +81,39 @@ export async function loadUiCache(): Promise<void> {
     });
     const loaded = new Map<string, unknown>();
     for (const row of rows) {
-      if (!row || row.version !== VERSION || typeof row.id !== "string" || !row.id.startsWith(`${session}:`)) continue;
+      if (!row || row.version !== VERSION || typeof row.id !== "string" || !row.id.startsWith(`${sourceSession}:`)) continue;
       try {
-        loaded.set(row.id.slice(session.length + 1), JSON.parse(await decryptText(row.payload)) as unknown);
+        loaded.set(row.id.slice(sourceSession.length + 1), JSON.parse(await decryptText(row.payload)) as unknown);
       } catch { /* Corrupt or obsolete entries are ignored independently. */ }
     }
     if (expired) { db.close(); return; }
+    // Even if a fork cannot be written (for example, quota is exhausted),
+    // recover the existing draft for this visit and leave its storage intact.
+    for (const [key, value] of loaded) values.set(key, value);
+    if (validPrevious && session !== validPrevious) {
+      // Copy all entries, including drafts for tabs that have not mounted yet.
+      // Publish the new ID only after the transaction commits.
+      try { await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        const store = tx.objectStore(STORE);
+        for (const row of rows) {
+          if (row?.version === VERSION && typeof row.id === "string" && row.id.startsWith(`${validPrevious}:`)) {
+            store.put({ ...row, id: `${session}:${row.id.slice(validPrevious.length + 1)}` });
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      }); } catch {
+        db.close();
+        reportFailure();
+        return;
+      }
+    }
+    if (expired) { db.close(); return; }
+    sessionStorage.setItem(SESSION_KEY, session);
     database = db;
     db.onversionchange = () => { db.close(); database = null; };
-    for (const [key, value] of loaded) values.set(key, value);
   } catch { reportFailure(); /* The app still starts with defaults. */ }
   }
 }

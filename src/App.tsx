@@ -431,6 +431,8 @@ export default function App() {
     (v): v is string => typeof v === "string" && /^(?:[1-4])?$/.test(v));
   const [error, setError] = useState("");
   const [slots, setSlots] = useState<Slot[]>([]);
+  const slotsRef = useRef(slots);
+  slotsRef.current = slots;
   const epochRef = useRef(0);
   /** Preflight-only guard: React state hasn't flushed when a duplicate
    *  trigger (double-click, key repeat, duplicate keydown) lands. Released
@@ -564,10 +566,14 @@ export default function App() {
   /** Deep-linkable part of the inpaint URL (D18): kept in a ref, reported by
    *  InpaintTab via onInpaintSourceChange and set by entry points. */
   const inpaintSrcKey = useRef<{ kind: string; id?: string } | null>(null);
+  const deepRequestSeq = useRef(0);
   /** Single funnel for every tab switch (routing rule): state + URL move
    *  together. Never call setTab directly. URL writes go through
    *  historyLayers so modal entries unwind before the route pushes. */
   const goTo = useCallback((id: TabId, opts?: { replace?: boolean }) => {
+    deepRequestSeq.current += 1;
+    deepResolved.current = null;
+    setDeepSrc(null);
     setTab(id);
     setNavOpen(false);
     const want =
@@ -610,6 +616,8 @@ export default function App() {
   // that change the base URL (layer-only pops close modals, never route).
   useEffect(() => {
     return onRoutePop(() => {
+      deepRequestSeq.current += 1;
+      deepResolved.current = null;
       const t = tabFromPath(window.location.pathname);
       if (!t) {
         replaceUrl("/");
@@ -1409,7 +1417,8 @@ export default function App() {
     window.setTimeout(() => {
       // A tombstoned record (deleted mid-reveal) or a cleared library must
       // never merge: drop the slot instead of resurrecting the card.
-      if (epochRef.current !== epoch || deletedIdsRef.current.has(gen.id)) {
+      if (epochRef.current !== epoch || deletedIdsRef.current.has(gen.id) ||
+          !slotsRef.current.some((slot) => slot.key === key && slot.gen?.id === gen.id)) {
         setSlots((prev) => prev.filter((x) => x.key !== key));
         return;
       }
@@ -1661,6 +1670,10 @@ export default function App() {
       // Refuse (dialog stays open) instead of interleaving with paid saves.
       const res = await withExclusiveActivity(async () => {
         const n = await importBackup(text, backupPass);
+        // Imported rows may reuse locally deleted ids. Lift tombstones before
+        // reading the imported store, and invalidate older reloads.
+        deletedIdsRef.current.clear();
+        bumpLibrarySeq();
         await reloadLibrary({ silent: true });
         broadcastLibChanged();
         return n;
@@ -1676,10 +1689,6 @@ export default function App() {
       const skipped = n.unreadable > 0 ? ` ${n.unreadable} item(s) couldn't be decrypted and were skipped.` : "";
       const legacy = n.legacy ? " Old backup: restores only where made." : "";
       pushToast("ok", `Imported ${n.records} generation(s)${extra}.${skipped}${legacy} Reloading…`);
-      // Restored rows may reuse ids: drop tombstones and move the clock so
-      // no stale reload can hide or duplicate them.
-      deletedIdsRef.current.clear();
-      bumpLibrarySeq();
     } catch (e) {
       setBackupErr(e instanceof Error ? e.message : "Import failed — not a valid backup.");
     } finally {
@@ -1735,6 +1744,7 @@ export default function App() {
   /* ----- inpaint entry points (N5): lightbox + full-size viewer land here ----- */
   const [inpaintSource, setInpaintSource] = useState<InpaintSource | null>(null);
   const enterInpaint = (s: InpaintSource) => {
+    deepRequestSeq.current += 1;
     setInpaintSource(s);
     setLightbox(null);
     setViewer(null);
@@ -1744,6 +1754,7 @@ export default function App() {
   /** InpaintTab reports source changes so the URL stays deep-linkable. */
   const onInpaintSourceChange = useCallback((s: { kind: string; id?: string } | null) => {
     inpaintSrcKey.current = s;
+    if (s) deepRequestSeq.current += 1;
   }, []);
   /* ----- deep-link source (D18): resolve ?src= after the library loads, then
      feed it through the existing pendingSource path (discard confirm kept) ----- */
@@ -1753,6 +1764,7 @@ export default function App() {
     const key = `${deepSrc.kind}:${deepSrc.id}`;
     if (deepResolved.current === key) return;
     deepResolved.current = key;
+    const request = ++deepRequestSeq.current;
     if (deepSrc.kind === "generation") {
       const g = generations.find((x) => x.id === deepSrc.id);
       if (g) {
@@ -1772,6 +1784,7 @@ export default function App() {
       try {
         const thumbs = await listReferenceThumbs();
         const url = await loadReferenceImage(deepSrc.id);
+        if (deepRequestSeq.current !== request) return;
         setInpaintSource({
           url,
           kind: "reference",
@@ -1779,6 +1792,7 @@ export default function App() {
           label: thumbs.find((t) => t.id === deepSrc.id)?.name || "Reference",
         });
       } catch {
+        if (deepRequestSeq.current !== request) return;
         pushToast("info", "That image isn't in the library anymore.");
         replaceUrl("/inpaint");
       }

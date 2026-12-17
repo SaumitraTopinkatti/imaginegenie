@@ -81,6 +81,10 @@ Threat-model notes (honest limits):
   against anyone with profile/filesystem access. If encryption can't start,
   the app shows a banner and refuses to save or generate — new data is never
   silently downgraded.
+- UI drafts use the same device key in a separate IndexedDB database. They
+  can remain after a tab closes or the library is cleared, and are not part
+  of library backups. Clearing site data removes them. Browsers without Web
+  Locks may create another encrypted draft copy on each refresh.
 - Backups ("Back up library") are passphrase-protected: the device key is
   wrapped with a key derived from your passphrase (PBKDF2-SHA256, 600k
   iterations, random salt) and embedded in the file, so the backup restores on

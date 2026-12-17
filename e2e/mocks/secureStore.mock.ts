@@ -253,6 +253,18 @@ export async function saveReference(r: StoredReference): Promise<void> {
   persist();
 }
 
+export async function updateReference(
+  id: string,
+  metadata: Pick<StoredReference, "name" | "description" | "group">
+): Promise<boolean> {
+  maybeFail("save");
+  const current = references.get(id);
+  if (!current) return false;
+  references.set(id, { ...current, ...metadata });
+  persist();
+  return true;
+}
+
 export async function listRawReferences(): Promise<StoredReference[]> {
   return [...references.values()].sort((a, b) => b.createdAt - a.createdAt);
 }
@@ -525,6 +537,7 @@ const _apiCheck: typeof Real = {
   deleteRecord,
   clearRecords,
   saveReference,
+  updateReference,
   listRawReferences,
   deleteReference,
   clearReferences,
